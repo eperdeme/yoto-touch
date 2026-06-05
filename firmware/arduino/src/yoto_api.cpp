@@ -12,6 +12,7 @@
 #include <freertos/semphr.h>
 #include <lvgl.h>
 #include <pngle.h>
+#include <time.h>
 #include "sd_cache.h"
 
 // Auth endpoints
@@ -27,6 +28,27 @@ static const char *YOTO_AUDIENCE = "https://api.yotoplay.com";
 
 static const char *SCOPES = "offline_access family:library:view family:devices:view "
                             "family:devices:control user:content:view";
+static const bool DEVICE_LIMIT_SCOPES_ENABLED = false;
+
+class PsramJsonAllocator : public ArduinoJson::Allocator {
+  public:
+    void *allocate(size_t size) override {
+        return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+
+    void deallocate(void *ptr) override {
+        heap_caps_free(ptr);
+    }
+
+    void *reallocate(void *ptr, size_t newSize) override {
+        return heap_caps_realloc(ptr, newSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+};
+
+static PsramJsonAllocator s_jsonAllocator;
+static size_t s_lastLibraryBodyBytes = 0;
+static size_t s_lastLibraryJsonBytes = 0;
+static size_t s_lastDetailJsonBytes = 0;
 
 // Forward declaration
 static String urlEncode(const String &s);
@@ -34,7 +56,7 @@ static String urlEncode(const String &s);
 // Token storage in NVS
 static String s_accessToken;
 static String s_refreshToken;
-static unsigned long s_tokenExpiresAt = 0;  // millis
+static unsigned long s_tokenExpiresAt = 0;
 static String s_deviceId;
 static SemaphoreHandle_t s_authMtx = nullptr;
 
@@ -44,6 +66,19 @@ static void lockAuth() {
 
 static void unlockAuth() {
     if (s_authMtx) xSemaphoreGive(s_authMtx);
+}
+
+// Wall-clock helpers. SNTP is started after WiFi connects (see main.cpp), so
+// time() is only trustworthy once it has synced. Token expiry is stored as an
+// absolute epoch so it survives reboots and the ~49.7-day millis() wrap.
+static const time_t CLOCK_VALID_THRESHOLD = 1700000000; // 2023-11-14
+
+static time_t nowEpoch() {
+    return time(nullptr);
+}
+
+static bool clockValid() {
+    return nowEpoch() > CLOCK_VALID_THRESHOLD;
 }
 
 static void saveTokens() {
@@ -68,9 +103,9 @@ static void loadTokens() {
     p.begin("yoto_auth", true);
     s_accessToken = p.getString("access", "");
     s_refreshToken = p.getString("refresh", "");
-    // Stored expiry was based on millis(), which resets on every reboot.
-    // Keep the refresh token, but force a fresh access token after boot.
-    s_tokenExpiresAt = 0;
+    // Restore the persisted absolute expiry (epoch seconds). Keeping it avoids
+    // forcing a needless token rotation on every boot.
+    s_tokenExpiresAt = p.getULong("expires", 0);
     s_deviceId = p.getString("device", "");
     p.end();
 }
@@ -133,7 +168,7 @@ DeviceCodeResult yotoStartDeviceFlow() {
     String resp = http.getString();
     http.end();
 
-    JsonDocument doc;
+    JsonDocument doc(&s_jsonAllocator);
     if (deserializeJson(doc, resp) != DeserializationError::Ok) return res;
 
     res.deviceCode = doc["device_code"].as<String>();
@@ -184,13 +219,13 @@ String yotoPollDeviceFlow(const String &deviceCode) {
     http.end();
 
     if (code == 200) {
-        JsonDocument doc;
+        JsonDocument doc(&s_jsonAllocator);
         if (deserializeJson(doc, resp) != DeserializationError::Ok) return "error";
         lockAuth();
         s_accessToken = doc["access_token"].as<String>();
         s_refreshToken = doc["refresh_token"] | s_refreshToken;
         int expiresIn = doc["expires_in"] | 3600;
-        s_tokenExpiresAt = millis() + (unsigned long)expiresIn * 1000UL - 30000UL;
+        s_tokenExpiresAt = clockValid() ? (unsigned long)(nowEpoch() + expiresIn - 60) : 0;
         saveTokens();
         unlockAuth();
         Serial.println("[yoto] authorized! tokens saved.");
@@ -198,7 +233,7 @@ String yotoPollDeviceFlow(const String &deviceCode) {
     }
 
     if (code == 403) {
-        JsonDocument doc;
+        JsonDocument doc(&s_jsonAllocator);
         if (deserializeJson(doc, resp) == DeserializationError::Ok) {
             String err = doc["error"].as<String>();
             if (err == "authorization_pending" || err == "slow_down") {
@@ -214,9 +249,14 @@ String yotoPollDeviceFlow(const String &deviceCode) {
 
 // ---------- Token refresh ----------
 
-static bool refreshTokenUnlocked() {
-    if (s_refreshToken.length() == 0) return false;
+// Outcome of a single refresh POST. The distinction matters: a dropped/timed-out
+// response (NetworkError) must NOT clear the stored refresh token, otherwise a
+// transient TLS hiccup permanently breaks the rotating-token chain and forces a
+// re-login. Only an explicit auth rejection means the token is truly dead.
+enum class RefreshResult { Success, NetworkError, AuthRejected, OtherError };
 
+// Performs one refresh attempt. Caller must hold the auth lock.
+static RefreshResult refreshAttempt() {
     WiFiClientSecure sec;
     sec.setInsecure();
     HTTPClient http;
@@ -228,35 +268,72 @@ static bool refreshTokenUnlocked() {
                   "&refresh_token=" + urlEncode(s_refreshToken);
 
     int code = http.POST(body);
-    if (code != 200) {
-        String resp = (code > 0) ? http.getString() : "";
-        Serial.printf("[yoto] refresh failed: %d %s\n", code, resp.c_str());
-        http.end();
-        bool explicitlyInvalid = resp.indexOf("invalid_grant") >= 0 ||
-                                 resp.indexOf("invalid_token") >= 0 ||
-                                 resp.indexOf("expired") >= 0;
-        if (explicitlyInvalid) {
-            Serial.println("[yoto] refresh token rejected; clearing stored auth");
-            clearTokensUnlocked();
-        }
-        return false;
-    }
-
-    String resp = http.getString();
+    String resp = (code > 0) ? http.getString() : "";
     http.end();
 
-    JsonDocument doc;
-    if (deserializeJson(doc, resp) != DeserializationError::Ok) return false;
+    // code <= 0 means the request never completed (timeout, connection reset,
+    // TLS failure). The server may or may not have rotated the token; treat as
+    // transient and keep what we have.
+    if (code <= 0) {
+        Serial.printf("[yoto] refresh network error: %d\n", code);
+        return RefreshResult::NetworkError;
+    }
 
-    s_accessToken = doc["access_token"].as<String>();
-    // Yoto rotates refresh tokens
-    String newRefresh = doc["refresh_token"] | "";
-    if (newRefresh.length()) s_refreshToken = newRefresh;
-    int expiresIn = doc["expires_in"] | 3600;
-    s_tokenExpiresAt = millis() + (unsigned long)expiresIn * 1000UL - 30000UL;
-    saveTokens();
-    Serial.println("[yoto] token refreshed");
-    return true;
+    if (code == 200) {
+        JsonDocument doc(&s_jsonAllocator);
+        if (deserializeJson(doc, resp) != DeserializationError::Ok) {
+            Serial.println("[yoto] refresh 200 but JSON parse failed");
+            return RefreshResult::OtherError;
+        }
+        String newAccess = doc["access_token"] | "";
+        if (newAccess.length() == 0) return RefreshResult::OtherError;
+        s_accessToken = newAccess;
+        // Yoto (Auth0) rotates refresh tokens: persist the new one immediately.
+        String newRefresh = doc["refresh_token"] | "";
+        if (newRefresh.length()) s_refreshToken = newRefresh;
+        int expiresIn = doc["expires_in"] | 3600;
+        s_tokenExpiresAt = clockValid() ? (unsigned long)(nowEpoch() + expiresIn - 60) : 0;
+        saveTokens();
+        Serial.println("[yoto] token refreshed");
+        return RefreshResult::Success;
+    }
+
+    // A 4xx with an explicit OAuth auth error means the refresh token is dead.
+    // Anything else (5xx, unexpected body) is treated as transient.
+    bool authRejected = (code == 400 || code == 401 || code == 403) &&
+                        (resp.indexOf("invalid_grant") >= 0 ||
+                         resp.indexOf("unauthorized_client") >= 0 ||
+                         resp.indexOf("invalid_client") >= 0);
+    Serial.printf("[yoto] refresh failed: %d %s\n", code, resp.c_str());
+    return authRejected ? RefreshResult::AuthRejected : RefreshResult::OtherError;
+}
+
+static bool refreshTokenUnlocked() {
+    if (s_refreshToken.length() == 0) return false;
+
+    // Retry transient failures. Auth0 honours a small reuse-leeway window after
+    // a rotation, so an immediate retry with the same token often succeeds even
+    // if the previous response was lost in flight.
+    const int kMaxAttempts = 3;
+    for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
+        RefreshResult r = refreshAttempt();
+        if (r == RefreshResult::Success) return true;
+        if (r == RefreshResult::AuthRejected) {
+            Serial.println("[yoto] refresh token rejected; clearing stored auth");
+            clearTokensUnlocked();
+            return false;
+        }
+        // NetworkError / OtherError: transient — back off and retry.
+        if (attempt < kMaxAttempts) {
+            Serial.printf("[yoto] refresh transient failure, retry %d/%d\n",
+                          attempt + 1, kMaxAttempts);
+            vTaskDelay(pdMS_TO_TICKS(1000UL * attempt));
+        }
+    }
+    // Exhausted retries on a transient error: keep the token so a later attempt
+    // or a reboot can recover. Never clear here.
+    Serial.println("[yoto] refresh failed after retries; keeping token for later");
+    return false;
 }
 
 static bool forceRefreshToken() {
@@ -269,9 +346,16 @@ static bool forceRefreshToken() {
 bool yotoEnsureToken() {
     lockAuth();
     bool ok = true;
-    if (s_accessToken.length() == 0 || s_tokenExpiresAt == 0 || millis() >= s_tokenExpiresAt) {
-        ok = refreshTokenUnlocked();
+    // Refresh proactively only when we have no access token, or when the clock
+    // is trustworthy and the token has actually expired. When the clock hasn't
+    // synced yet we rely on the 401/403 retry path in apiGet/apiPost rather than
+    // rotating the refresh token on every boot.
+    bool needRefresh = s_accessToken.length() == 0;
+    if (!needRefresh && clockValid() && s_tokenExpiresAt != 0 &&
+        (unsigned long)nowEpoch() >= s_tokenExpiresAt) {
+        needRefresh = true;
     }
+    if (needRefresh) ok = refreshTokenUnlocked();
     unlockAuth();
     return ok;
 }
@@ -357,7 +441,7 @@ bool yotoListDevices(std::vector<YotoDevice> &out) {
     String body = apiGet("/device-v2/devices/mine");
     if (!body.length()) return false;
 
-    JsonDocument doc;
+    JsonDocument doc(&s_jsonAllocator);
     if (deserializeJson(doc, body) != DeserializationError::Ok) return false;
 
     JsonArray devices = doc["devices"].as<JsonArray>();
@@ -481,6 +565,7 @@ static bool fetchLibraryPath(const char *path, PsramWriteStream &body) {
                       written, (unsigned)body.size());
         return false;
     }
+    s_lastLibraryBodyBytes = body.size();
     Serial.printf("[yoto] library %s body: %u bytes\n", path, (unsigned)body.size());
     return true;
 }
@@ -499,6 +584,107 @@ static String jsonStringConst(JsonVariantConst v) {
     if (v.is<String>()) return v.as<String>();
     if (v.is<int>()) return String(v.as<int>());
     return "";
+}
+
+static int jsonPercent(JsonVariantConst v, int fallback = -1) {
+    String raw = jsonStringConst(v);
+    raw.trim();
+    if (!raw.length()) return fallback;
+    bool numeric = true;
+    for (unsigned i = 0; i < raw.length(); i++) {
+        char c = raw[i];
+        if (!isDigit(c) && !(i == 0 && c == '-')) {
+            numeric = false;
+            break;
+        }
+    }
+    if (!numeric) return fallback;
+    int val = raw.toInt();
+    if (val < 0) return fallback;
+    return max(0, min(100, val));
+}
+
+static void allowTimestampFields(JsonVariant v) {
+    v["createdAt"] = true;
+    v["created_at"] = true;
+    v["created"] = true;
+    v["addedAt"] = true;
+    v["added_at"] = true;
+    v["dateCreated"] = true;
+    v["date_created"] = true;
+    v["lastPlayedAt"] = true;
+    v["last_played_at"] = true;
+    v["playedAt"] = true;
+    v["lastPlayed"] = true;
+    v["lastPlayedDate"] = true;
+    v["last_played"] = true;
+}
+
+static void allowLibraryCardFields(JsonVariant v) {
+    v["cardId"] = true;
+    v["contentId"] = true;
+    v["id"] = true;
+    v["shareType"] = true;
+    v["title"] = true;
+    v["name"] = true;
+    v["metadata"]["author"] = true;
+    v["metadata"]["cover"]["imageS"] = true;
+    v["metadata"]["cover"]["imageL"] = true;
+    v["metadata"]["genre"] = true;
+    v["metadata"]["media"]["duration"] = true;
+    v["metadata"]["note"] = true;
+    v["metadata"]["series"] = true;
+    v["metadata"]["sequence_number"] = true;
+    v["metadata"]["duration"] = true;
+
+    v["content"]["cardId"] = true;
+    v["content"]["contentId"] = true;
+    v["content"]["id"] = true;
+    v["content"]["title"] = true;
+    v["content"]["name"] = true;
+    v["content"]["author"] = true;
+    v["content"]["cover"]["imageS"] = true;
+    v["content"]["cover"]["imageL"] = true;
+    v["content"]["playbackType"] = true;
+    v["content"]["metadata"]["author"] = true;
+    v["content"]["metadata"]["cover"]["imageS"] = true;
+    v["content"]["metadata"]["cover"]["imageL"] = true;
+    v["content"]["metadata"]["genre"] = true;
+    v["content"]["metadata"]["media"]["duration"] = true;
+    v["content"]["metadata"]["note"] = true;
+    v["content"]["metadata"]["series"] = true;
+    v["content"]["metadata"]["sequence_number"] = true;
+    v["content"]["metadata"]["duration"] = true;
+
+    v["card"]["cardId"] = true;
+    v["card"]["contentId"] = true;
+    v["card"]["id"] = true;
+    v["card"]["title"] = true;
+    v["card"]["name"] = true;
+    v["card"]["author"] = true;
+    v["card"]["cover"]["imageS"] = true;
+    v["card"]["cover"]["imageL"] = true;
+    v["card"]["content"]["cover"]["imageS"] = true;
+    v["card"]["content"]["cover"]["imageL"] = true;
+    v["card"]["content"]["playbackType"] = true;
+    v["card"]["metadata"]["author"] = true;
+    v["card"]["metadata"]["cover"]["imageS"] = true;
+    v["card"]["metadata"]["cover"]["imageL"] = true;
+    v["card"]["metadata"]["genre"] = true;
+    v["card"]["metadata"]["media"]["duration"] = true;
+    v["card"]["metadata"]["note"] = true;
+    v["card"]["metadata"]["series"] = true;
+    v["card"]["metadata"]["sequence_number"] = true;
+    v["card"]["metadata"]["duration"] = true;
+
+    allowTimestampFields(v);
+    allowTimestampFields(v["metadata"]);
+    allowTimestampFields(v["content"]);
+    allowTimestampFields(v["content"]["metadata"]);
+    allowTimestampFields(v["card"]);
+    allowTimestampFields(v["card"]["metadata"]);
+    allowTimestampFields(v["card"]["content"]);
+    allowTimestampFields(v["card"]["content"]["metadata"]);
 }
 
 static String fnv1aHex(const char *data, size_t len) {
@@ -687,7 +873,7 @@ static bool extractLibraryCardObject(const char *json, size_t len, const String 
 }
 
 static String cardIdFromDetailJson(const String &cardJson) {
-    JsonDocument filter;
+    JsonDocument filter(&s_jsonAllocator);
     filter["cardId"] = true;
     filter["contentId"] = true;
     filter["id"] = true;
@@ -701,7 +887,7 @@ static String cardIdFromDetailJson(const String &cardJson) {
     filter["card"]["content"]["contentId"] = true;
     filter["card"]["content"]["id"] = true;
 
-    JsonDocument doc;
+    JsonDocument doc(&s_jsonAllocator);
     if (deserializeJson(doc, cardJson, DeserializationOption::Filter(filter)) != DeserializationError::Ok) return "";
     JsonObject outer = doc.as<JsonObject>();
     JsonObject card = cardContentObject(outer);
@@ -811,8 +997,11 @@ static bool yotoFetchFamilyLibraryCardDetail(const String &cardId, YotoCardDetai
 }
 
 static bool parseCardDetailJson(const String &cardJson, YotoCardDetail &out) {
-    JsonDocument doc;
+    size_t jsonFreeBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    JsonDocument doc(&s_jsonAllocator);
     DeserializationError err = deserializeJson(doc, cardJson);
+    size_t jsonFreeAfter = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_lastDetailJsonBytes = jsonFreeBefore > jsonFreeAfter ? jsonFreeBefore - jsonFreeAfter : 0;
     if (err != DeserializationError::Ok) {
         Serial.printf("[yoto] detail parse error: %s\n", err.c_str());
         return false;
@@ -876,10 +1065,86 @@ static bool parseLibraryCard(JsonObject outer, YotoCard &yc) {
     yc.duration = firstInt(meta, media, "duration", "durationSeconds");
     yc.sequenceNumber = -1;
     parseSeries(meta, yc);
+
+    JsonVariantConst root = outer;
+    yc.addedAt = findStringRecursive(root, "createdAt", "created_at", "addedAt");
+    if (!yc.addedAt.length()) yc.addedAt = findStringRecursive(root, "added_at", "dateCreated", "date_created");
+    yc.lastPlayedAt = findStringRecursive(root, "lastPlayedAt", "last_played_at", "playedAt");
+    if (!yc.lastPlayedAt.length()) yc.lastPlayedAt = findStringRecursive(root, "lastPlayed", "lastPlayedDate", "last_played");
     return true;
 }
 
-bool yotoFetchLibrary(std::vector<YotoCard> &out) {
+static bool parseLibraryCardsStreaming(const char *json, size_t len, YotoCardList &out) {
+    if (!json || !len) return false;
+
+    const char *cardsKey = strstr(json, "\"cards\"");
+    if (!cardsKey) return false;
+    const char *array = strchr(cardsKey, '[');
+    if (!array) return false;
+
+    JsonDocument filter(&s_jsonAllocator);
+    allowLibraryCardFields(filter);
+
+    out.clear();
+    out.reserve(384);
+    size_t maxCardJsonBytes = 0;
+    bool inString = false;
+    bool escape = false;
+    int depth = 0;
+    const char *objStart = nullptr;
+    unsigned parsed = 0;
+
+    for (const char *p = array + 1; p < json + len; p++) {
+        char c = *p;
+        if (inString) {
+            if (escape) escape = false;
+            else if (c == '\\') escape = true;
+            else if (c == '"') inString = false;
+            continue;
+        }
+
+        if (c == '"') { inString = true; continue; }
+        if (c == ']' && depth == 0) break;
+
+        if (c == '{') {
+            if (depth == 0) objStart = p;
+            depth++;
+        } else if (c == '}' && depth > 0) {
+            depth--;
+            if (depth == 0 && objStart) {
+                size_t objLen = (size_t)(p - objStart + 1);
+                size_t jsonFreeBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                {
+                    JsonDocument doc(&s_jsonAllocator);
+                    DeserializationError err = deserializeJson(
+                        doc, objStart, objLen, DeserializationOption::Filter(filter));
+                    size_t jsonFreeAfter = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                    size_t used = jsonFreeBefore > jsonFreeAfter ? jsonFreeBefore - jsonFreeAfter : 0;
+                    if (used > maxCardJsonBytes) maxCardJsonBytes = used;
+
+                    if (err == DeserializationError::Ok) {
+                        YotoCard yc;
+                        if (parseLibraryCard(doc.as<JsonObject>(), yc)) {
+                            out.push_back(std::move(yc));
+                            parsed++;
+                        }
+                    } else {
+                        Serial.printf("[yoto] card parse error at %u: %s\n", parsed, err.c_str());
+                    }
+                }
+                objStart = nullptr;
+                vTaskDelay(1);
+            }
+        }
+    }
+
+    s_lastLibraryJsonBytes = maxCardJsonBytes;
+    Serial.printf("[yoto] library streamed parse: %u cards peakJson=%uK\n",
+        parsed, (unsigned)((maxCardJsonBytes + 1023) / 1024));
+    return parsed > 0;
+}
+
+bool yotoFetchLibrary(YotoCardList &out) {
     if (!yotoEnsureToken()) return false;
 
     Serial.printf("[yoto] fetch library, heap=%u internal=%u psram=%u\n",
@@ -905,82 +1170,10 @@ bool yotoFetchLibrary(std::vector<YotoCard> &out) {
         }
     }
 
-    // Filter to keep only necessary fields
-    JsonDocument filter;
-    filter["cards"][0]["cardId"] = true;
-    filter["cards"][0]["contentId"] = true;
-    filter["cards"][0]["id"] = true;
-    filter["cards"][0]["shareType"] = true;
-    filter["cards"][0]["title"] = true;
-    filter["cards"][0]["name"] = true;
-    filter["cards"][0]["metadata"]["author"] = true;
-    filter["cards"][0]["metadata"]["cover"]["imageS"] = true;
-    filter["cards"][0]["metadata"]["cover"]["imageL"] = true;
-    filter["cards"][0]["metadata"]["genre"] = true;
-    filter["cards"][0]["metadata"]["media"]["duration"] = true;
-    filter["cards"][0]["metadata"]["note"] = true;
-    filter["cards"][0]["metadata"]["series"] = true;
-    filter["cards"][0]["metadata"]["sequence_number"] = true;
-    filter["cards"][0]["metadata"]["duration"] = true;
-    filter["cards"][0]["content"]["cardId"] = true;
-    filter["cards"][0]["content"]["contentId"] = true;
-    filter["cards"][0]["content"]["id"] = true;
-    filter["cards"][0]["content"]["title"] = true;
-    filter["cards"][0]["content"]["name"] = true;
-    filter["cards"][0]["content"]["author"] = true;
-    filter["cards"][0]["content"]["cover"]["imageS"] = true;
-    filter["cards"][0]["content"]["cover"]["imageL"] = true;
-    filter["cards"][0]["content"]["playbackType"] = true;
-    filter["cards"][0]["content"]["metadata"]["author"] = true;
-    filter["cards"][0]["content"]["metadata"]["cover"]["imageS"] = true;
-    filter["cards"][0]["content"]["metadata"]["cover"]["imageL"] = true;
-    filter["cards"][0]["content"]["metadata"]["genre"] = true;
-    filter["cards"][0]["content"]["metadata"]["media"]["duration"] = true;
-    filter["cards"][0]["content"]["metadata"]["note"] = true;
-    filter["cards"][0]["content"]["metadata"]["series"] = true;
-    filter["cards"][0]["content"]["metadata"]["sequence_number"] = true;
-    filter["cards"][0]["content"]["metadata"]["duration"] = true;
-    filter["cards"][0]["card"]["cardId"] = true;
-    filter["cards"][0]["card"]["contentId"] = true;
-    filter["cards"][0]["card"]["id"] = true;
-    filter["cards"][0]["card"]["title"] = true;
-    filter["cards"][0]["card"]["name"] = true;
-    filter["cards"][0]["card"]["author"] = true;
-    filter["cards"][0]["card"]["cover"]["imageS"] = true;
-    filter["cards"][0]["card"]["cover"]["imageL"] = true;
-    filter["cards"][0]["card"]["content"]["cover"]["imageS"] = true;
-    filter["cards"][0]["card"]["content"]["cover"]["imageL"] = true;
-    filter["cards"][0]["card"]["content"]["playbackType"] = true;
-    filter["cards"][0]["card"]["metadata"]["author"] = true;
-    filter["cards"][0]["card"]["metadata"]["cover"]["imageS"] = true;
-    filter["cards"][0]["card"]["metadata"]["cover"]["imageL"] = true;
-    filter["cards"][0]["card"]["metadata"]["genre"] = true;
-    filter["cards"][0]["card"]["metadata"]["media"]["duration"] = true;
-    filter["cards"][0]["card"]["metadata"]["note"] = true;
-    filter["cards"][0]["card"]["metadata"]["series"] = true;
-    filter["cards"][0]["card"]["metadata"]["sequence_number"] = true;
-    filter["cards"][0]["card"]["metadata"]["duration"] = true;
-
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(
-        doc, body.data(), body.size(), DeserializationOption::Filter(filter));
-
-    if (err != DeserializationError::Ok) {
-        Serial.printf("[yoto] library parse error: %s\n", err.c_str());
+    if (!parseLibraryCardsStreaming(body.data(), body.size(), out)) {
+        Serial.println("[yoto] library parse error: no cards parsed");
         return false;
     }
-
-    JsonArray cards = doc["cards"].as<JsonArray>();
-    out.clear();
-    for (JsonObject c : cards) {
-        YotoCard yc;
-        if (!parseLibraryCard(c, yc)) continue;
-        out.push_back(yc);
-    }
-
-    std::sort(out.begin(), out.end(), [](const YotoCard &a, const YotoCard &b) {
-        return a.title < b.title;
-    });
 
     Serial.printf("[yoto] library %s: %u cards\n", source, (unsigned)out.size());
     return true;
@@ -1000,10 +1193,13 @@ bool yotoFetchCardDetail(const String &cardId, YotoCardDetail &out) {
     String body = apiGet("/content/" + cardId);
     if (!body.length()) return yotoFetchFamilyLibraryCardDetail(cardId, out);
 
-    JsonDocument doc;
+    size_t jsonFreeBefore = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    JsonDocument doc(&s_jsonAllocator);
     if (deserializeJson(doc, body) != DeserializationError::Ok) {
         return yotoFetchFamilyLibraryCardDetail(cardId, out);
     }
+    size_t jsonFreeAfter = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    s_lastDetailJsonBytes = jsonFreeBefore > jsonFreeAfter ? jsonFreeBefore - jsonFreeAfter : 0;
 
     // API sometimes wraps as {"card": {...}}
     JsonObject card = doc["card"].as<JsonObject>();
@@ -1077,10 +1273,86 @@ bool yotoStop() {
     return apiPost("/device-v2/" + did + "/command/card/stop");
 }
 
+static int s_cachedMaxVolumeLimit = 100;
+static bool s_cachedMaxVolumeKnown = false;
+static unsigned long s_volumeLimitFetchedAt = 0;
+static const unsigned long VOLUME_LIMIT_TTL_MS = 5UL * 60UL * 1000UL;
+
+bool yotoFetchVolumeState(YotoVolumeState &out) {
+    out = YotoVolumeState();
+    if (!DEVICE_LIMIT_SCOPES_ENABLED) {
+        static bool logged = false;
+        if (!logged) {
+            Serial.println("[yoto] volume limit probe disabled: device status/config scopes not requested");
+            logged = true;
+        }
+        return false;
+    }
+
+    String did = yotoGetDeviceId();
+    if (!did.length()) return false;
+
+    int dayLimit = -1;
+    int nightLimit = -1;
+    int currentVolume = -1;
+    int dayMode = -1;
+    bool gotAny = false;
+
+    String configBody = apiGet("/device-v2/" + did + "/config");
+    if (configBody.length()) {
+        JsonDocument doc(&s_jsonAllocator);
+        if (deserializeJson(doc, configBody) == DeserializationError::Ok) {
+            JsonObject config = doc["config"].as<JsonObject>();
+            if (!config.isNull()) {
+                dayLimit = jsonPercent(config["maxVolumeLimit"], -1);
+                nightLimit = jsonPercent(config["nightMaxVolumeLimit"], -1);
+                currentVolume = jsonPercent(config["volumeLevel"], currentVolume);
+                gotAny = dayLimit >= 0 || nightLimit >= 0 || currentVolume >= 0;
+            }
+        }
+    }
+
+    String statusBody = apiGet("/device-v2/" + did + "/status");
+    if (statusBody.length()) {
+        JsonDocument doc(&s_jsonAllocator);
+        if (deserializeJson(doc, statusBody) == DeserializationError::Ok) {
+            JsonObject status = doc.as<JsonObject>();
+            dayMode = jsonPercent(status["dayMode"], -1);
+            currentVolume = jsonPercent(status["userVolumePercentage"], currentVolume);
+            currentVolume = jsonPercent(status["systemVolumePercentage"], currentVolume);
+            gotAny = true;
+        }
+    }
+
+    int selectedLimit = -1;
+    if (dayMode == 0 && nightLimit >= 0) selectedLimit = nightLimit;
+    else if (dayLimit >= 0) selectedLimit = dayLimit;
+    else if (nightLimit >= 0) selectedLimit = nightLimit;
+
+    if (selectedLimit >= 0) {
+        out.maxVolumeLimit = selectedLimit;
+        out.maxKnown = true;
+        s_cachedMaxVolumeLimit = selectedLimit;
+        s_cachedMaxVolumeKnown = true;
+        s_volumeLimitFetchedAt = millis();
+    }
+    out.currentVolume = currentVolume;
+
+    Serial.printf("[yoto] volume state current=%d max=%d known=%d dayMode=%d\n",
+        out.currentVolume, out.maxVolumeLimit, out.maxKnown, dayMode);
+    return gotAny;
+}
+
 bool yotoSetVolume(int vol) {
     String did = yotoGetDeviceId();
     if (!did.length()) return false;
-    vol = max(0, min(100, vol));
+    if (!s_cachedMaxVolumeKnown || millis() - s_volumeLimitFetchedAt > VOLUME_LIMIT_TTL_MS) {
+        YotoVolumeState state;
+        yotoFetchVolumeState(state);
+    }
+    int limit = s_cachedMaxVolumeKnown ? s_cachedMaxVolumeLimit : 100;
+    vol = max(0, min(limit, vol));
+    Serial.printf("[yoto] set volume %d (limit=%d known=%d)\n", vol, limit, s_cachedMaxVolumeKnown);
     String payload = "{\"volume\":" + String(vol) + "}";
     return apiPost("/device-v2/" + did + "/command/volume/set", payload);
 }
@@ -1344,4 +1616,13 @@ bool yotoDownloadCover(const String &url, uint8_t **outRgb565, int thumbSize) {
 
     Serial.printf("[yoto] cover: unknown format (0x%02X 0x%02X)\n", s_rawBuf[0], s_rawBuf[1]);
     return false;
+}
+
+YotoApiMemoryStats yotoApiMemoryStats() {
+    YotoApiMemoryStats stats;
+    stats.coverScratchBytes = s_rawBuf ? kRawBufSize : 0;
+    stats.lastLibraryBodyBytes = s_lastLibraryBodyBytes;
+    stats.lastLibraryJsonBytes = s_lastLibraryJsonBytes;
+    stats.lastDetailJsonBytes = s_lastDetailJsonBytes;
+    return stats;
 }

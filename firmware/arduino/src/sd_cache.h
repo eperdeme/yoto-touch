@@ -23,6 +23,8 @@ struct CardMeta {
     String series;
     int sequenceNumber = -1;
     int duration = 0;
+    String addedAt;
+    String lastPlayedAt;
 };
 
 namespace sdcache {
@@ -42,7 +44,14 @@ bool loadDetailsSignature(String &outSignature);
 bool saveDetailsSignature(const String &signature);
 
 // Manifest (full card list for the current filter signature).
+bool saveManifest(const String &signature, const CardMeta *cards, size_t count);
 bool saveManifest(const String &signature, const std::vector<CardMeta> &cards);
+
+template <typename Alloc>
+bool saveManifest(const String &signature, const std::vector<CardMeta, Alloc> &cards) {
+    return saveManifest(signature, cards.data(), cards.size());
+}
+
 bool loadManifest(String &outSignature, std::vector<CardMeta> &outCards);
 
 // Dev helpers.

@@ -14,6 +14,13 @@
 #define LV_USE_STDLIB_STRING  LV_STDLIB_CLIB
 #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
 
+// Covers are raw RGB565 image descriptors (no PNG/decode at display time), so
+// the decoded-image cache buys us little and its retained references fight the
+// manual cover-cache eviction (we call lv_image_cache_drop explicitly). Keep it
+// small so LVGL doesn't pin cover buffers we're trying to free.
+#define LV_CACHE_DEF_SIZE       (32 * 1024)
+#define LV_IMAGE_HEADER_CACHE_DEF_CNT  16
+
 /* HAL SETTINGS */
 #define LV_DEF_REFR_PERIOD  33      /* ms (~30 FPS) */
 #define LV_DPI_DEF          130     /* Approximate for 7" 800x480 */

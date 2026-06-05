@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <vector>
+#include "psram_alloc.h"
 
 // ---------- Auth ----------
 // Returns true if we have valid tokens in NVS.
@@ -58,8 +59,11 @@ struct YotoCard {
     String series;
     int sequenceNumber; // -1 if unset
     int duration;       // seconds, 0 if unset
+    String addedAt;     // API creation/addition timestamp, if exposed
+    String lastPlayedAt;// API timestamp, if exposed
 };
-bool yotoFetchLibrary(std::vector<YotoCard> &out);
+using YotoCardList = PsramVector<YotoCard>;
+bool yotoFetchLibrary(YotoCardList &out);
 
 // ---------- Card detail ----------
 struct YotoCardDetail {
@@ -77,11 +81,28 @@ struct YotoCardDetail {
 bool yotoFetchCardDetail(const String &cardId, YotoCardDetail &out);
 
 // ---------- Player control ----------
+struct YotoVolumeState {
+    int currentVolume = -1;
+    int maxVolumeLimit = 100;
+    bool maxKnown = false;
+};
+
+bool yotoFetchVolumeState(YotoVolumeState &out);
 bool yotoPlayCard(const String &cardId);
 bool yotoPause();
 bool yotoResume();
 bool yotoStop();
 bool yotoSetVolume(int vol);
+
+// ---------- Memory diagnostics ----------
+struct YotoApiMemoryStats {
+    size_t coverScratchBytes = 0;
+    size_t lastLibraryBodyBytes = 0;
+    size_t lastLibraryJsonBytes = 0;
+    size_t lastDetailJsonBytes = 0;
+};
+
+YotoApiMemoryStats yotoApiMemoryStats();
 
 // ---------- Cover download ----------
 // Download PNG cover and decode to a newly allocated RGB565 buffer.

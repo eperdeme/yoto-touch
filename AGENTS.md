@@ -66,7 +66,13 @@ pio device monitor -p /dev/cu.wchusbserial110 -b 115200
   obvious from reading the code alone. Fetch the relevant endpoint docs to
   confirm request/response shape, required scopes, and error codes.
 - Auth: `login.yotoplay.com`. API: `api.yotoplay.com`.
-- Scopes: `offline_access family:library:view family:devices:view family:devices:control user:content:view`
+- Yoto dev portal is the source of truth for OAuth scopes. Only these portal
+  scopes are defined: `family:library:view`, `family:library:manage`,
+  `user:content:view`, `user:icons:manage`, `user:content:manage`,
+  `family:devices:view`, `family:devices:manage`, `family:devices:control`,
+  `family:view`, `offline_access`. If endpoint docs imply a scope outside this
+  list, ask the user to revalidate it against the Yoto dev portal before using it.
+- Current requested scopes: `offline_access family:library:view family:devices:view family:devices:control user:content:view`
 - Tokens stored in NVS namespace `"yoto_auth"`.
 - Per-request `WiFiClientSecure` (no persistent TLS session).
 - WiFi power-save disabled (`esp_wifi_set_ps(WIFI_PS_NONE)`) to prevent

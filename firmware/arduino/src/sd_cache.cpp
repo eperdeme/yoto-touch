@@ -227,17 +227,17 @@ static bool skipStr(FsFile &f) {
     return true;
 }
 
-bool saveManifest(const String &sig, const std::vector<CardMeta> &cards) {
+bool saveManifest(const String &sig, const CardMeta *cards, size_t count) {
     if (!s_ready) return false;
     SdLock lk;
     if (sig.length() > 255) return false;
     FsFile f = sd.open(kManifestPath, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) return false;
-    // Version byte (5 = lightweight full library: no long descriptions in RAM)
-    uint8_t version = 5;
+    // Version byte (6 = lightweight full library plus timestamp fields)
+    uint8_t version = 6;
     f.write(&version, 1);
     writeStr(f, sig);
-    uint16_t n = (uint16_t)min((size_t)0xFFFF, cards.size());
+    uint16_t n = (uint16_t)min((size_t)0xFFFF, count);
     uint8_t nb[2] = { (uint8_t)(n & 0xFF), (uint8_t)(n >> 8) };
     f.write(nb, 2);
     for (uint16_t i = 0; i < n; i++) {
@@ -254,9 +254,15 @@ bool saveManifest(const String &sig, const std::vector<CardMeta> &cards) {
         uint32_t dur = (uint32_t)max(0, c.duration);
         uint8_t db[4] = { (uint8_t)(dur & 0xFF), (uint8_t)(dur >> 8), (uint8_t)(dur >> 16), (uint8_t)(dur >> 24) };
         f.write(db, 4);
+        writeStr(f, c.addedAt);
+        writeStr(f, c.lastPlayedAt);
     }
     f.close();
     return true;
+}
+
+bool saveManifest(const String &sig, const std::vector<CardMeta> &cards) {
+    return saveManifest(sig, cards.data(), cards.size());
 }
 
 bool loadManifest(String &outSig, std::vector<CardMeta> &out) {
@@ -269,7 +275,7 @@ bool loadManifest(String &outSig, std::vector<CardMeta> &out) {
     uint8_t version = 0;
     if (f.read(&version, 1) != 1) { f.close(); return false; }
 
-    if (version == 2 || version == 3 || version == 4 || version == 5) {
+    if (version == 2 || version == 3 || version == 4 || version == 5 || version == 6) {
         // New format with author/coverUrl/series
         if (!readStr(f, outSig)) { f.close(); return false; }
         uint8_t nb[2];
@@ -301,6 +307,11 @@ bool loadManifest(String &outSig, std::vector<CardMeta> &out) {
                 if (f.read(db, 4) != 4) { f.close(); return false; }
                 m.duration = (int)((uint32_t)db[0] | ((uint32_t)db[1] << 8) |
                                    ((uint32_t)db[2] << 16) | ((uint32_t)db[3] << 24));
+            }
+            if (version >= 6) {
+                if (!readStr(f, m.addedAt) || !readStr(f, m.lastPlayedAt)) {
+                    f.close(); return false;
+                }
             }
             if (m.id.length()) out.push_back(m);
         }

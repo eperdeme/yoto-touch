@@ -36,6 +36,9 @@ extern "C" void lv_image_cache_drop(const void *src);
 // ---------- constants ----------
 static const int THUMB_SIZE = 144;
 static const int DETAIL_COVER_SIZE = 260;
+static const uint32_t COVER_TLS_MIN_INTERNAL = 90000;
+static const uint32_t COVER_TLS_MIN_LARGEST_BLOCK = 45000;
+static const uint32_t COVER_TLS_COOLDOWN_MS = 30000;
 static const uint32_t DETAIL_COVER_TLS_MIN_INTERNAL = 90000;
 static const int GRID_COLS = 4;
 static const int GRID_ROWS = 2;
@@ -177,10 +180,24 @@ static void blSetDuty(uint8_t d) {
     ledcWrite(PIN_BL, d);
 }
 
+// Animation exec cb: drive the backlight duty directly (bypasses blSetDuty's
+// equality guard so each animated step is applied).
+static void blAnimSetDuty(void *, int32_t v) {
+    currentBlDuty = (uint8_t)v;
+    ledcWrite(PIN_BL, (uint8_t)v);
+}
+
 static void wakeScreen() {
     lastInteractionMs = millis();
     if (screenOff || currentBlDuty != BL_DUTY_ACTIVE) {
-        blSetDuty(BL_DUTY_ACTIVE);
+        // Fade up from the current level instead of snapping on, so waking from
+        // a dark idle screen reads as a gentle "wake" rather than a harsh flash.
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_exec_cb(&a, blAnimSetDuty);
+        lv_anim_set_values(&a, currentBlDuty, BL_DUTY_ACTIVE);
+        lv_anim_set_duration(&a, 220);
+        lv_anim_start(&a);
         screenOff = false;
     }
 }
@@ -211,7 +228,7 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
 String currentAuthor = "";       // empty = all authors
 String currentSeries = "";       // empty = no series filter
 String currentSort = "title";    // title | title_desc | author
-String currentSource = "";      // empty | creative | purchased
+String currentSource = "";      // empty | creative | purchased | recent | new
 
 // ---------- Background network task ----------
 // All HTTP I/O runs here on core 0 so the LVGL UI loop on core 1 never blocks.
@@ -223,6 +240,7 @@ enum NetCmd : uint8_t {
     NET_RESUME,
     NET_STOP,
     NET_VOLUME,            // intArg = volume 0-100
+    NET_FETCH_VOLUME_STATE,
     NET_FETCH_MANIFEST,    // reload library from Yoto API
     NET_FETCH_PAGE,        // fetch covers for a page (download PNG + decode)
     NET_FETCH_DETAIL,      // fetch card detail
@@ -251,7 +269,7 @@ struct SeriesDetail {
 // Result slots — written by net task, consumed by UI loop.
 static volatile bool netManifestReady = false;
 static volatile bool netManifestOk = false;
-static std::vector<CardMeta> netManifestCards;
+static PsramVector<CardMeta> netManifestCards;
 static SemaphoreHandle_t netManifestMtx;
 
 static volatile bool netDetailReady = false;
@@ -279,6 +297,11 @@ static volatile bool netCacheFillReady = false;
 static volatile int netCacheFillIndex = -1;
 static volatile bool netCacheFillSaved = false;
 
+static volatile bool netVolumeReady = false;
+static volatile bool netVolumeOk = false;
+static YotoVolumeState netVolumeState;
+static SemaphoreHandle_t netVolumeMtx;
+
 // Auth result
 static volatile bool netAuthReady = false;
 static String        netAuthResult;     // "authorized", "pending", "expired", "error"
@@ -300,11 +323,45 @@ static void setNowPlaying(const String &id, const String &title);
 static void playCardNow(const String &id);
 
 // Forward-declared; defined in UI state section.
-static std::vector<CardMeta> libraryCards;         // full synced library
-static std::vector<uint16_t> visibleCardIdx;        // current filtered/sorted view into libraryCards
+static PsramVector<CardMeta> libraryCards;          // full synced library
+static PsramVector<uint16_t> visibleCardIdx;         // current filtered/sorted view into libraryCards
 
 static const CardMeta &visibleCardAt(int pos) {
     return libraryCards[visibleCardIdx[pos]];
+}
+
+static volatile uint32_t coverTlsCooldownUntil = 0;
+
+static bool coverTlsHeapReadyQuiet(uint32_t minInternal = COVER_TLS_MIN_INTERNAL,
+                                   uint32_t minLargest = COVER_TLS_MIN_LARGEST_BLOCK) {
+    uint32_t now = millis();
+    if ((int32_t)(coverTlsCooldownUntil - now) > 0) return false;
+    size_t internalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return internalFree >= minInternal && largestBlock >= minLargest;
+}
+
+static bool coverTlsHeapReady(const char *tag, const char *id,
+                              uint32_t minInternal = COVER_TLS_MIN_INTERNAL,
+                              uint32_t minLargest = COVER_TLS_MIN_LARGEST_BLOCK) {
+    uint32_t now = millis();
+    if ((int32_t)(coverTlsCooldownUntil - now) > 0) {
+        Serial.printf("[cover] skip %s %s TLS cooldown %ums\n",
+            tag ? tag : "cover", id ? id : "", (unsigned)(coverTlsCooldownUntil - now));
+        return false;
+    }
+
+    size_t internalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t largestBlock = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (internalFree >= minInternal && largestBlock >= minLargest) return true;
+
+    coverTlsCooldownUntil = now + COVER_TLS_COOLDOWN_MS;
+    Serial.printf("[cover] skip %s %s internal=%u big=%u need=%u/%u cooldown=%ums\n",
+        tag ? tag : "cover", id ? id : "",
+        (unsigned)internalFree, (unsigned)largestBlock,
+        (unsigned)minInternal, (unsigned)minLargest,
+        (unsigned)COVER_TLS_COOLDOWN_MS);
+    return false;
 }
 
 static bool cardComesBeforeInSeries(const CardMeta &a, const CardMeta &b) {
@@ -388,16 +445,35 @@ static void netTaskFn(void *) {
         case NET_RESUME: { yotoResume(); break; }
         case NET_STOP: { yotoStop(); break; }
         case NET_VOLUME: { yotoSetVolume(req.intArg); break; }
+        case NET_FETCH_VOLUME_STATE: {
+            YotoVolumeState state;
+            bool ok = yotoFetchVolumeState(state);
+            xSemaphoreTake(netVolumeMtx, portMAX_DELAY);
+            netVolumeState = state;
+            netVolumeOk = ok;
+            netVolumeReady = true;
+            xSemaphoreGive(netVolumeMtx);
+            break;
+        }
         case NET_FETCH_MANIFEST: {
             // Fetch full library from Yoto API
-            std::vector<YotoCard> yCards;
-            std::vector<CardMeta> results;
+            YotoCardList yCards;
+            PsramVector<CardMeta> results;
             bool ok = yotoFetchLibrary(yCards);
             if (ok) {
                 for (const auto &yc : yCards) {
-                    results.push_back({yc.cardId, yc.title, yc.author, yc.coverUrl,
-                                       "", "", "", yc.shareType, yc.series,
-                                       yc.sequenceNumber, yc.duration});
+                    CardMeta meta;
+                    meta.id = yc.cardId;
+                    meta.title = yc.title;
+                    meta.author = yc.author;
+                    meta.coverUrl = yc.coverUrl;
+                    meta.shareType = yc.shareType;
+                    meta.series = yc.series;
+                    meta.sequenceNumber = yc.sequenceNumber;
+                    meta.duration = yc.duration;
+                    meta.addedAt = yc.addedAt;
+                    meta.lastPlayedAt = yc.lastPlayedAt;
+                    results.push_back(std::move(meta));
                 }
             }
             xSemaphoreTake(netManifestMtx, portMAX_DELAY);
@@ -405,16 +481,18 @@ static void netTaskFn(void *) {
             netManifestOk = ok;
             netManifestReady = true;
             xSemaphoreGive(netManifestMtx);
-            Serial.printf("[net] manifest done, stack HWM=%u heap=%u internal=%u\n",
+            Serial.printf("[net] manifest done, stack HWM=%u heap=%u internal=%u big=%u\n",
                 (unsigned)uxTaskGetStackHighWaterMark(nullptr),
                 (unsigned)ESP.getFreeHeap(),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             break;
         }
         case NET_FETCH_PAGE: {
-            Serial.printf("[net] fetch page %d, heap=%u internal=%u\n",
+            Serial.printf("[net] fetch page %d, heap=%u internal=%u big=%u\n",
                 req.intArg, (unsigned)ESP.getFreeHeap(),
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
             netFetchPageIntoCache(req.intArg);
             netPageNum = req.intArg;
             netPageReady = true;
@@ -442,13 +520,11 @@ static void netTaskFn(void *) {
             }
 
             uint8_t *pixels = nullptr;
-            uint32_t internalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
             bool ok = false;
-            if (coverUrl.length() && internalFree >= DETAIL_COVER_TLS_MIN_INTERNAL) {
+            if (coverUrl.length() && coverTlsHeapReady("detail cover", cardId.c_str(), DETAIL_COVER_TLS_MIN_INTERNAL)) {
                 ok = yotoDownloadCover(coverUrl, &pixels, DETAIL_COVER_SIZE);
             } else {
-                Serial.printf("[cover] skip detail cover %s internal=%u\n",
-                    cardId.c_str(), (unsigned)internalFree);
+                Serial.printf("[cover] skip detail cover %s\n", cardId.c_str());
             }
 
             xSemaphoreTake(netDetailCoverMtx, portMAX_DELAY);
@@ -505,6 +581,7 @@ static void netInit() {
     netDetailCoverMtx = xSemaphoreCreateMutex();
     netFiltersMtx     = xSemaphoreCreateMutex();
     netSeriesBrowseMtx = xSemaphoreCreateMutex();
+    netVolumeMtx      = xSemaphoreCreateMutex();
     netAuthMtx        = xSemaphoreCreateMutex();
     netQueue = xQueueCreate(8, sizeof(NetRequest));
     coverCacheMtx = xSemaphoreCreateMutex();
@@ -535,6 +612,11 @@ static void netStop() {
 
 static void netSetVolume(int vol) {
     NetRequest r; r.cmd = NET_VOLUME; r.intArg = vol; r.strArg[0] = 0;
+    xQueueSend(netQueue, &r, 0);
+}
+
+static void netFetchVolumeState() {
+    NetRequest r; r.cmd = NET_FETCH_VOLUME_STATE; r.intArg = 0; r.strArg[0] = 0;
     xQueueSend(netQueue, &r, 0);
 }
 
@@ -601,12 +683,20 @@ struct StringHash {
 };
 static std::unordered_map<String, CachedCover *, StringHash> coverCache;
 
+// Cards known to have no cover art (or whose download/decode has definitively
+// failed). Tracked as bare IDs so they don't each occupy a 41 KB PSRAM buffer
+// like the old gray-placeholder did, and so prefetch/cache-fill treat them as
+// "done" instead of retrying forever. Protected by coverCacheMtx.
+static std::set<String> noCoverIds;
+
 static int currentPage = 0;
 static int restorePage = 0;
 static int pendingPage = -1;
 static bool loading = false;
 static bool cacheFillInFlight = false;
 static int cacheFillIndex = 0;
+static const int RECENT_HISTORY_LIMIT = 48;
+static std::vector<String> recentCardIds;
 
 // Visible-page state: one tile per slot.
 static lv_obj_t *slotImg[PAGE_SIZE] = {nullptr};
@@ -618,6 +708,8 @@ static lv_obj_t *statusLabel = nullptr;
 static lv_obj_t *filterBtnLabel = nullptr;
 static lv_obj_t *creativeTopBtn = nullptr;
 static lv_obj_t *purchasedTopBtn = nullptr;
+static lv_obj_t *recentTopBtn = nullptr;
+static lv_obj_t *newTopBtn = nullptr;
 static lv_obj_t *bootSplash = nullptr;
 static lv_obj_t *bootSplashLabel = nullptr;
 static lv_obj_t *prevBtn = nullptr;
@@ -653,10 +745,30 @@ static bool isCreativeCard(const CardMeta &card) {
     return card.shareType == "myo" || card.shareType.length() == 0;
 }
 
+static int recentRankFor(const String &id) {
+    for (int i = 0; i < (int)recentCardIds.size(); i++) {
+        if (recentCardIds[i] == id) return i;
+    }
+    return -1;
+}
+
 static bool cardMatchesSource(const CardMeta &card) {
     if (currentSource == "creative") return isCreativeCard(card);
     if (currentSource == "purchased") return !isCreativeCard(card);
+    if (currentSource == "recent") return recentRankFor(card.id) >= 0 || card.lastPlayedAt.length();
+    if (currentSource == "new") return card.addedAt.length();
     return true;
+}
+
+static void replaceLibraryCardsFrom(std::vector<CardMeta> &cards) {
+    libraryCards.clear();
+    libraryCards.reserve(cards.size());
+    for (auto &card : cards) libraryCards.push_back(std::move(card));
+    // A fresh library snapshot may include covers we previously gave up on;
+    // forget the "no cover" marks so those cards are re-evaluated.
+    if (coverCacheMtx) xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+    noCoverIds.clear();
+    if (coverCacheMtx) xSemaphoreGive(coverCacheMtx);
 }
 
 static void setBootSplashText(const char *text) {
@@ -672,11 +784,18 @@ static void hideBootSplash() {
 
 static void syncPixels(uint8_t *data, size_t bytes) {
     if (!data) return;
+    // ESP_CACHE_MSYNC_FLAG_UNALIGNED is required because not every cover buffer
+    // is 64-byte (cache-line) aligned in both address and size. Thumbnails
+    // happen to be (allocAlignedPsram + 144*144*2 is a multiple of 64), but the
+    // 260x260 detail cover (135200 bytes, from yotoDownloadCover) is aligned in
+    // neither, which otherwise fails with ESP_ERR_INVALID_ARG (258). For a
+    // cache-to-memory writeback, syncing the overlapping cache lines is safe.
     esp_err_t err = esp_cache_msync(
         data,
         bytes,
         ESP_CACHE_MSYNC_FLAG_DIR_C2M |
-            ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+            ESP_CACHE_MSYNC_FLAG_TYPE_DATA |
+            ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     if (err != ESP_OK) {
         Serial.printf("[cover] cache sync failed: %d\n", (int)err);
     }
@@ -769,8 +888,16 @@ static bool netFetchPageIntoCache(int page) {
             vTaskDelay(1);
             continue;
         }
+        {
+            // Already known to have no cover — don't waste a TLS attempt.
+            xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+            bool known = noCoverIds.count(cardId) > 0;
+            xSemaphoreGive(coverCacheMtx);
+            if (known) { vTaskDelay(1); continue; }
+        }
 
         bool fetched = false;
+        bool tlsSkipped = false;
         uint8_t *coverPixels = nullptr;
 
         // Try SD cache first
@@ -786,21 +913,26 @@ static bool netFetchPageIntoCache(int page) {
         }
 
         // Download + decode from Yoto CDN
-        if (!fetched && coverUrl.length() && yotoDownloadCover(coverUrl, &coverPixels, THUMB_SIZE)) {
-            sdcache::saveCover(cardId, coverPixels, THUMB_BYTES);
-            Serial.printf("[cover] %s (%s) downloaded OK\n", cardId.c_str(), jobs[i].title.c_str());
-            fetched = true;
+        if (!fetched && coverUrl.length()) {
+            if (coverTlsHeapReady("page cover", cardId.c_str())) {
+                if (yotoDownloadCover(coverUrl, &coverPixels, THUMB_SIZE)) {
+                    sdcache::saveCover(cardId, coverPixels, THUMB_BYTES);
+                    Serial.printf("[cover] %s (%s) downloaded OK\n", cardId.c_str(), jobs[i].title.c_str());
+                    fetched = true;
+                }
+            } else {
+                tlsSkipped = true;
+            }
         }
 
-        if (!fetched) {
-            coverPixels = (uint8_t *)heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (coverPixels) {
-                memset(coverPixels, 0xEF, THUMB_BYTES);
-                Serial.printf("[cover] %s no cover\n", cardId.c_str());
-                fetched = true;
-            } else {
-                Serial.printf("[cover] %s no cover buffer\n", cardId.c_str());
-            }
+        if (!fetched && !tlsSkipped) {
+            // No SD copy, a URL that yielded nothing (or no URL at all): record
+            // that this card has no cover so we render a coloured placeholder
+            // tile instead of retrying. Costs one short string, not 41 KB.
+            xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+            noCoverIds.insert(cardId);
+            xSemaphoreGive(coverCacheMtx);
+            Serial.printf("[cover] %s no cover\n", cardId.c_str());
         }
 
         if (fetched && coverPixels) {
@@ -827,6 +959,7 @@ static bool netFillOneCover(int index) {
     CardMeta card = libraryCards[index];
     if (!card.id.length() || !card.coverUrl.length()) return false;
     if (sdcache::hasCover(card.id)) return false;
+    if (!coverTlsHeapReady("cache fill", card.id.c_str())) return false;
 
     uint8_t *coverPixels = nullptr;
     if (!yotoDownloadCover(card.coverUrl, &coverPixels, THUMB_SIZE)) return false;
@@ -926,6 +1059,18 @@ static uint16_t hueForId(const char *id) {
     uint32_t h = 2166136261u;
     for (const char *p = id; p && *p; ++p) { h ^= (uint8_t)*p; h *= 16777619u; }
     return (uint16_t)(h % 360);
+}
+
+// Paint a tile's image as a per-card coloured placeholder (used until the real
+// cover loads, or permanently for cover-less cards). Uses LVGL's HSV helper for
+// a muted, child-friendly fill — low saturation/value so the white title label
+// stays readable on top.
+static void applyPlaceholderTile(lv_obj_t *img, const char *id) {
+    if (!img) return;
+    lv_color_t c = lv_color_hsv_to_rgb(hueForId(id), 45, 60);
+    lv_obj_set_style_bg_color(img, c, 0);
+    lv_obj_set_style_bg_opa(img, LV_OPA_COVER, 0);
+    lv_obj_invalidate(img);
 }
 
 // Add a coloured "chip" with an icon + text to the chips row.
@@ -1209,13 +1354,18 @@ static void onCardClick(lv_event_t *e) {
 static void evictDistantCovers() {
     int keepStart = max(0, (currentPage - 1) * PAGE_SIZE);
     int keepEnd   = min((int)visibleCardIdx.size(), (currentPage + 2) * PAGE_SIZE);
-    // Build a set of IDs to keep.
-    std::set<String> keep;
-    for (int i = keepStart; i < keepEnd; i++) keep.insert(visibleCardAt(i).id);
-    // Walk the cache and free anything outside the keep set.
+    // The keep window is at most 3 pages; check membership by scanning that
+    // small range directly instead of allocating a std::set every render.
+    auto inKeepWindow = [&](const String &id) -> bool {
+        for (int i = keepStart; i < keepEnd; i++) {
+            if (visibleCardAt(i).id == id) return true;
+        }
+        return false;
+    };
+    // Walk the cache and free anything outside the keep window.
     xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
     for (auto it = coverCache.begin(); it != coverCache.end(); ) {
-        if (keep.count(it->first) == 0) {
+        if (!inKeepWindow(it->first)) {
             if (it->second) {
                 const lv_image_dsc_t *src = &it->second->dsc;
                 for (int i = 0; i < PAGE_SIZE; i++) {
@@ -1232,12 +1382,16 @@ static void evictDistantCovers() {
             ++it;
         }
     }
+    // Keep the no-cover set roughly bounded to the resident window too.
+    for (auto it = noCoverIds.begin(); it != noCoverIds.end(); ) {
+        if (!inKeepWindow(*it)) it = noCoverIds.erase(it);
+        else ++it;
+    }
     xSemaphoreGive(coverCacheMtx);
 }
 
 static void renderGrid() {
     evictDistantCovers();
-
     int start = currentPage * PAGE_SIZE;
     int end = min((int)visibleCardIdx.size(), start + PAGE_SIZE);
 
@@ -1271,7 +1425,11 @@ static void renderGrid() {
                 lv_image_set_src(img, &it->second->dsc);
                 lv_obj_invalidate(img); // Force redraw
             } else {
+                // No cover (yet, or none exists): show an instant per-card
+                // coloured placeholder so the grid never looks empty/broken to
+                // a child while covers stream in. The title label sits over it.
                 lv_image_set_src(img, NULL);
+                applyPlaceholderTile(img, cm.id.c_str());
             }
             slotImg[i] = img;
 
@@ -1303,7 +1461,7 @@ static void flashBtn(lv_obj_t *b);
 //     [u8 id_len][id bytes][u8 title_len][title bytes]
 
 static String manifestSignature() {
-    return "library-v4";
+    return "library-v6";
 }
 
 static void updateFilterButtonLabel() {
@@ -1320,6 +1478,48 @@ static void updateFilterButtonLabel() {
     if (purchasedTopBtn) {
         lv_obj_set_style_bg_color(purchasedTopBtn, lv_color_hex(currentSource == "purchased" ? 0x1f6feb : 0x30363d), 0);
     }
+    if (recentTopBtn) {
+        lv_obj_set_style_bg_color(recentTopBtn, lv_color_hex(currentSource == "recent" ? 0x8957e5 : 0x30363d), 0);
+    }
+    if (newTopBtn) {
+        lv_obj_set_style_bg_color(newTopBtn, lv_color_hex(currentSource == "new" ? 0xd29922 : 0x30363d), 0);
+    }
+}
+
+static void parseRecentHistory(const String &raw) {
+    recentCardIds.clear();
+    int start = 0;
+    while (start < raw.length() && (int)recentCardIds.size() < RECENT_HISTORY_LIMIT) {
+        int end = raw.indexOf('\n', start);
+        if (end < 0) end = raw.length();
+        String id = raw.substring(start, end);
+        id.trim();
+        if (id.length() && recentRankFor(id) < 0) recentCardIds.push_back(id);
+        start = end + 1;
+    }
+}
+
+static void saveRecentHistory() {
+    Preferences p;
+    if (!p.begin("yoto_ui", false)) return;
+    String raw;
+    for (const auto &id : recentCardIds) {
+        raw += id;
+        raw += '\n';
+    }
+    p.putString("recent", raw);
+    p.end();
+}
+
+static void rememberPlayedCard(const String &id) {
+    if (!id.length()) return;
+    for (auto it = recentCardIds.begin(); it != recentCardIds.end(); ) {
+        if (*it == id) it = recentCardIds.erase(it);
+        else ++it;
+    }
+    recentCardIds.insert(recentCardIds.begin(), id);
+    if ((int)recentCardIds.size() > RECENT_HISTORY_LIMIT) recentCardIds.resize(RECENT_HISTORY_LIMIT);
+    saveRecentHistory();
 }
 
 static void saveUiState() {
@@ -1340,6 +1540,7 @@ static void loadUiState() {
     currentAuthor = p.getString("author", currentAuthor);
     currentSeries = p.getString("series", currentSeries);
     currentSource = p.getString("source", currentSource);
+    parseRecentHistory(p.getString("recent", ""));
     restorePage = max(0, (int)p.getInt("page", 0));
     p.end();
 }
@@ -1433,7 +1634,27 @@ static void applyLibraryView(int targetPage) {
         visibleCardIdx.push_back((uint16_t)i);
     }
 
-    if (currentSeries.length()) {
+    if (currentSource == "recent") {
+        std::sort(visibleCardIdx.begin(), visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = libraryCards[a];
+                const CardMeta &cb = libraryCards[b];
+                int ra = recentRankFor(ca.id);
+                int rb = recentRankFor(cb.id);
+                if ((ra >= 0) != (rb >= 0)) return ra >= 0;
+                if (ra >= 0 && rb >= 0 && ra != rb) return ra < rb;
+                if (ca.lastPlayedAt != cb.lastPlayedAt) return ca.lastPlayedAt > cb.lastPlayedAt;
+                return ca.title < cb.title;
+            });
+    } else if (currentSource == "new") {
+        std::sort(visibleCardIdx.begin(), visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = libraryCards[a];
+                const CardMeta &cb = libraryCards[b];
+                if (ca.addedAt != cb.addedAt) return ca.addedAt > cb.addedAt;
+                return ca.title < cb.title;
+            });
+    } else if (currentSeries.length()) {
         std::sort(visibleCardIdx.begin(), visibleCardIdx.end(),
             [](uint16_t a, uint16_t b) { return cardComesBeforeInSeries(libraryCards[a], libraryCards[b]); });
     } else if (currentSort == "title_desc") {
@@ -1483,7 +1704,7 @@ static void reloadManifest() {
 }
 
 // Process manifest result from net task (called from loop polling).
-static void processManifestResult(std::vector<CardMeta> cards, bool ok) {
+static void processManifestResult(PsramVector<CardMeta> cards, bool ok) {
     if (!ok) {
         Serial.println("[manifest] refresh failed; keeping existing cards");
         if (statusLabel) lv_label_set_text(statusLabel, visibleCardIdx.empty() ? "Refresh failed" : "Offline cache");
@@ -1509,6 +1730,14 @@ static void loadPage(int page) {
     // Render skeleton immediately (uses cache for covers already present).
     renderGrid();
 
+    if (visibleCardIdx.empty()) {
+        if (currentSource == "recent") lv_label_set_text(statusLabel, "No recent plays");
+        else if (currentSource == "new") lv_label_set_text(statusLabel, "No dated cards");
+        else lv_label_set_text(statusLabel, "No cards");
+        loading = false;
+        return;
+    }
+
     // Check which covers on this page are still missing.
     int start = page * PAGE_SIZE;
     int count = min((int)visibleCardIdx.size() - start, PAGE_SIZE);
@@ -1532,19 +1761,29 @@ static int nextPrefetchPage() {
     // Only prefetch pages within the eviction window (current ± 1),
     // otherwise evictDistantCovers() frees them and we loop forever.
     int total = maxPageCount();
+    auto pageNeedsCover = [&](int pageStart, int pageEndExclusive) -> bool {
+        xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+        bool need = false;
+        for (int i = pageStart; i < pageEndExclusive; i++) {
+            const String &id = visibleCardAt(i).id;
+            auto it = coverCache.find(id);
+            bool covered = it != coverCache.end() && it->second && it->second->data;
+            if (!covered && noCoverIds.count(id) == 0) { need = true; break; }
+        }
+        xSemaphoreGive(coverCacheMtx);
+        return need;
+    };
     for (int d = 0; d <= 1; d++) {
         int a = currentPage + d;
         if (a >= 0 && a < total) {
-            for (int i = a * PAGE_SIZE; i < min((int)visibleCardIdx.size(), (a + 1) * PAGE_SIZE); i++) {
-                if (!isCovered(visibleCardAt(i).id)) return a;
-            }
+            if (pageNeedsCover(a * PAGE_SIZE, min((int)visibleCardIdx.size(), (a + 1) * PAGE_SIZE)))
+                return a;
         }
         if (d == 0) continue; // don't check currentPage - 0 twice
         int b = currentPage - d;
         if (b >= 0 && b < total) {
-            for (int i = b * PAGE_SIZE; i < min((int)visibleCardIdx.size(), (b + 1) * PAGE_SIZE); i++) {
-                if (!isCovered(visibleCardAt(i).id)) return b;
-            }
+            if (pageNeedsCover(b * PAGE_SIZE, min((int)visibleCardIdx.size(), (b + 1) * PAGE_SIZE)))
+                return b;
         }
     }
     return -1;
@@ -1552,6 +1791,7 @@ static int nextPrefetchPage() {
 
 static void backgroundPrefetch() {
     if (loading || pendingPage >= 0) return;
+    if (!coverTlsHeapReadyQuiet()) return;
 
     int p = nextPrefetchPage();
     if (p < 0) return;
@@ -1563,6 +1803,7 @@ static void backgroundPrefetch() {
 static void backgroundCacheFill() {
     if (loading || pendingPage >= 0 || cacheFillInFlight || libraryCards.empty()) return;
     if (cacheFillIndex >= (int)libraryCards.size()) return;
+    if (!coverTlsHeapReadyQuiet()) return;
 
     int start = cacheFillIndex;
     for (int attempts = 0; attempts < (int)libraryCards.size(); attempts++) {
@@ -1577,35 +1818,30 @@ static void backgroundCacheFill() {
     cacheFillIndex = (int)libraryCards.size();
 }
 
+static void goToPage(int target) {
+    if (loading) {
+        pendingPage = target;
+        currentPage = target;
+        renderGrid();
+        lv_label_set_text(statusLabel, "Loading...");
+    } else {
+        loadPage(target);
+    }
+}
+
 static void onPrev(lv_event_t *) {
     flashBtn(prevBtn);
     int p = (pendingPage >= 0 ? pendingPage : currentPage);
-    if (p > 0) {
-        int target = p - 1;
-        if (loading) {
-            pendingPage = target;
-            currentPage = target;
-            renderGrid();
-            lv_label_set_text(statusLabel, "Loading...");
-        } else {
-            loadPage(target);
-        }
-    }
+    int total = maxPageCount();
+    if (total <= 1) return;
+    goToPage(p > 0 ? p - 1 : total - 1);
 }
 static void onNext(lv_event_t *) {
     flashBtn(nextBtn);
     int p = (pendingPage >= 0 ? pendingPage : currentPage);
-    if (p + 1 < maxPageCount()) {
-        int target = p + 1;
-        if (loading) {
-            pendingPage = target;
-            currentPage = target;
-            renderGrid();
-            lv_label_set_text(statusLabel, "Loading...");
-        } else {
-            loadPage(target);
-        }
-    }
+    int total = maxPageCount();
+    if (total <= 1) return;
+    goToPage((p + 1) % total);
 }
 static void onPause(lv_event_t *)  { netPause(); }
 static void onResume(lv_event_t *) { netResume(); }
@@ -1668,6 +1904,14 @@ static void onCreativeTop(lv_event_t *) {
 
 static void onPurchasedTop(lv_event_t *) {
     setSourceFilter("purchased");
+}
+
+static void onRecentTop(lv_event_t *) {
+    setSourceFilter("recent");
+}
+
+static void onNewTop(lv_event_t *) {
+    setSourceFilter("new");
 }
 
 static void onSeriesPick(lv_event_t *e) {
@@ -1856,6 +2100,10 @@ static void devLogf(const char *fmt, ...) {
     lv_label_set_text(devLog, cur.c_str());
 }
 
+static void devClearLog() {
+    if (devLog) lv_label_set_text(devLog, "");
+}
+
 static void devWipeCache(lv_event_t *) {
     devLogf("wiping /yoto...");
     lv_timer_handler();
@@ -1867,14 +2115,73 @@ static void devWipeCache(lv_event_t *) {
 }
 
 static void devShowInfo(lv_event_t *) {
+    devClearLog();
     sdcache::Stats st;
-    if (!sdcache::stats(st)) { devLogf("SD not ready"); return; }
-    devLogf("card: %u MB  fat%u", (unsigned)st.cardSizeMB, st.fatType);
-    devLogf("covers: %u files, %llu B",
-            (unsigned)st.coverCount, (unsigned long long)st.coverBytes);
-    devLogf("manifest: %s", st.manifestPresent ? "present" : "missing");
-    devLogf("heap: %u  psram: %u",
-            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    if (sdcache::stats(st)) {
+    devLogf("SD: %u MB fat%u covers=%u", (unsigned)st.cardSizeMB,
+        st.fatType, (unsigned)st.coverCount);
+    devLogf("SD bytes: covers=%llu manifest=%s",
+        (unsigned long long)st.coverBytes,
+        st.manifestPresent ? "yes" : "no");
+    } else {
+    devLogf("SD: not ready");
+    }
+
+    auto pctUsed = [](const multi_heap_info_t &info) -> unsigned {
+    size_t total = info.total_free_bytes + info.total_allocated_bytes;
+    return total ? (unsigned)((100ULL * info.total_allocated_bytes + total / 2) / total) : 0;
+    };
+    auto kib = [](size_t bytes) -> unsigned { return (unsigned)((bytes + 1023) / 1024); };
+    auto heapLine = [&](const char *name, uint32_t caps) {
+    multi_heap_info_t info = {};
+    heap_caps_get_info(&info, caps);
+    devLogf("%s: %u%% free=%uK big=%uK min=%uK",
+        name, pctUsed(info), kib(info.total_free_bytes),
+        kib(info.largest_free_block), kib(info.minimum_free_bytes));
+    };
+
+    heapLine("internal", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    heapLine("DMA", MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    heapLine("PSRAM", MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    devLogf("cover TLS: %s", coverTlsHeapReadyQuiet() ? "ready" : "paused/low heap");
+    devLogf("stack hwm: ui=%u net=%u",
+        (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+        netTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(netTaskHandle) : 0);
+
+    size_t coverCount = 0;
+    if (coverCacheMtx) xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+    coverCount = coverCache.size();
+    if (coverCacheMtx) xSemaphoreGive(coverCacheMtx);
+
+    bool netDetailPending = false;
+    if (netDetailCoverMtx) {
+    xSemaphoreTake(netDetailCoverMtx, portMAX_DELAY);
+    netDetailPending = netDetailCoverPixels != nullptr;
+    xSemaphoreGive(netDetailCoverMtx);
+    }
+    size_t detailBytes = (detailCoverPixels ? DETAIL_COVER_BYTES : 0) +
+             (netDetailPending ? DETAIL_COVER_BYTES : 0);
+
+    size_t libraryEstimate = libraryCards.capacity() * sizeof(CardMeta) +
+                 visibleCardIdx.capacity() * sizeof(uint16_t) +
+                 recentCardIds.capacity() * sizeof(String);
+    for (const auto &card : libraryCards) {
+    libraryEstimate += card.id.length() + card.title.length() + card.author.length() +
+               card.coverUrl.length() + card.description.length() +
+               card.category.length() + card.language.length() + card.shareType.length() +
+               card.series.length() + card.addedAt.length() + card.lastPlayedAt.length() + 11;
+    }
+    for (const auto &id : recentCardIds) libraryEstimate += id.length() + 1;
+
+    YotoApiMemoryStats apiStats = yotoApiMemoryStats();
+    devLogf("covers: live=%u %uK detail=%uK scratch=%uK",
+        (unsigned)coverCount, kib(coverCount * THUMB_BYTES),
+        kib(detailBytes), kib(apiStats.coverScratchBytes));
+    devLogf("json: body=%uK libDoc~%uK detailDoc~%uK",
+        kib(apiStats.lastLibraryBodyBytes), kib(apiStats.lastLibraryJsonBytes),
+        kib(apiStats.lastDetailJsonBytes));
+    devLogf("cards: all=%u view=%u est=%uK",
+        (unsigned)libraryCards.size(), (unsigned)visibleCardIdx.size(), kib(libraryEstimate));
 }
 
 // Brightness: persist to NVS so it survives reboot.
@@ -1915,7 +2222,7 @@ static void onBlUp(lv_event_t *) {
 static void openDevModal() {
     if (devModal) return;
     devModal = lv_obj_create(lv_screen_active());
-    lv_obj_set_size(devModal, 620, 400);
+    lv_obj_set_size(devModal, 700, 420);
     lv_obj_center(devModal);
     lv_obj_set_style_bg_color(devModal, lv_color_hex(0x0d1117), 0);
     lv_obj_set_style_border_color(devModal, lv_color_hex(0xf85149), 0);
@@ -1943,7 +2250,7 @@ static void openDevModal() {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     };
     mkBtn("Wipe SD cache & reboot", 44, devWipeCache, 0xda3633);
-    mkBtn("Show SD info",           94, devShowInfo, 0x1f6feb);
+    mkBtn("Show SD + memory",       94, devShowInfo, 0x1f6feb);
     mkBtn("Close",                 144, dismissDevModal, 0x30363d);
 
     // --- Brightness controls ---
@@ -1992,7 +2299,7 @@ static void openDevModal() {
 
     // --- Right column: log ---
     devLog = lv_label_create(devModal);
-    lv_obj_set_width(devLog, 260);
+    lv_obj_set_width(devLog, 380);
     lv_obj_align(devLog, LV_ALIGN_TOP_RIGHT, 0, 44);
     lv_obj_set_style_text_font(devLog, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(devLog, lv_color_hex(0x8b949e), 0);
@@ -2018,6 +2325,15 @@ static lv_obj_t *npPlayPauseBtn = nullptr;
 static lv_obj_t *npPlayPauseLbl = nullptr;
 static bool npIsPlaying = false;
 static int npVolume = 50;
+static int npMaxVolume = 100;
+
+static int clampNpVolume(int vol) {
+    return max(0, min(npMaxVolume, vol));
+}
+
+static void updateNpVolumeLabel() {
+    if (npVolLbl) lv_label_set_text_fmt(npVolLbl, "%d%%", npVolume);
+}
 
 static String titleForCardId(const String &id) {
     for (const auto &c : libraryCards) {
@@ -2058,6 +2374,7 @@ static void setNowPlaying(const String &id, const String &title) {
 
 static void playCardNow(const String &id) {
     if (!id.length()) return;
+    rememberPlayedCard(id);
     setNowPlaying(id, titleForCardId(id));
     netPlayCard(id.c_str());
 }
@@ -2072,15 +2389,15 @@ static void dismissNpModal() {
 static void onNpClose(lv_event_t *) { dismissNpModal(); }
 
 static void onVolDown(lv_event_t *) {
-    npVolume = max(0, npVolume - 10);
+    npVolume = clampNpVolume(npVolume - 10);
     netSetVolume(npVolume);
-    if (npVolLbl) lv_label_set_text_fmt(npVolLbl, "%d%%", npVolume);
+    updateNpVolumeLabel();
 }
 
 static void onVolUp(lv_event_t *) {
-    npVolume = min(100, npVolume + 10);
+    npVolume = clampNpVolume(npVolume + 10);
     netSetVolume(npVolume);
-    if (npVolLbl) lv_label_set_text_fmt(npVolLbl, "%d%%", npVolume);
+    updateNpVolumeLabel();
 }
 
 static void updatePlayPauseBtn() {
@@ -2163,7 +2480,8 @@ static void openNpModal() {
     lv_obj_add_event_cb(minBtn, onVolDown, LV_EVENT_CLICKED, nullptr);
 
     npVolLbl = lv_label_create(npModal);
-    lv_label_set_text_fmt(npVolLbl, "%d%%", npVolume);
+    npVolume = clampNpVolume(npVolume);
+    updateNpVolumeLabel();
     lv_obj_set_style_text_color(npVolLbl, lv_color_hex(0xffffff), 0);
     lv_obj_set_style_text_font(npVolLbl, &lv_font_montserrat_24, 0);
     lv_obj_set_width(npVolLbl, 80);
@@ -2202,6 +2520,8 @@ static void openNpModal() {
     lv_obj_set_style_text_font(sl, &lv_font_montserrat_16, 0);
     lv_obj_center(sl);
     lv_obj_add_event_cb(stopBtn, onNpStop, LV_EVENT_CLICKED, nullptr);
+
+    netFetchVolumeState();
 }
 
 static void onNowPlayingTap(lv_event_t *) {
@@ -2316,42 +2636,67 @@ static void buildScreen() {
     lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
 
     lv_obj_t *homeBtn = lv_button_create(top);
-    lv_obj_set_size(homeBtn, 112, 44);
+    lv_obj_set_size(homeBtn, 92, 44);
     lv_obj_set_style_bg_color(homeBtn, lv_color_hex(0x21262d), 0);
     lv_obj_set_style_radius(homeBtn, 8, 0);
-    lv_obj_align(homeBtn, LV_ALIGN_LEFT_MID, 16, 0);
+    lv_obj_align(homeBtn, LV_ALIGN_LEFT_MID, 12, 0);
     lv_obj_add_event_cb(homeBtn, onHomeClick, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *homeLbl = lv_label_create(homeBtn);
     lv_label_set_text(homeLbl, LV_SYMBOL_HOME "  Home");
     lv_obj_set_style_text_font(homeLbl, &lv_font_montserrat_16, 0);
     lv_obj_center(homeLbl);
 
+    recentTopBtn = lv_button_create(top);
+    lv_obj_set_size(recentTopBtn, 108, 44);
+    lv_obj_set_style_bg_color(recentTopBtn, lv_color_hex(0x30363d), 0);
+    lv_obj_set_style_radius(recentTopBtn, 8, 0);
+    lv_obj_align(recentTopBtn, LV_ALIGN_LEFT_MID, 112, 0);
+    lv_obj_add_event_cb(recentTopBtn, onRecentTop, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *recentLbl = lv_label_create(recentTopBtn);
+    lv_label_set_text(recentLbl, LV_SYMBOL_PLAY "  Recent");
+    lv_obj_set_style_text_font(recentLbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(recentLbl);
+
+    newTopBtn = lv_button_create(top);
+    lv_obj_set_size(newTopBtn, 82, 44);
+    lv_obj_set_style_bg_color(newTopBtn, lv_color_hex(0x30363d), 0);
+    lv_obj_set_style_radius(newTopBtn, 8, 0);
+    lv_obj_align(newTopBtn, LV_ALIGN_LEFT_MID, 228, 0);
+    lv_obj_add_event_cb(newTopBtn, onNewTop, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *newLbl = lv_label_create(newTopBtn);
+    lv_label_set_text(newLbl, LV_SYMBOL_PLUS "  New");
+    lv_obj_set_style_text_font(newLbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(newLbl);
+
     creativeTopBtn = lv_button_create(top);
-    lv_obj_set_size(creativeTopBtn, 132, 44);
+    lv_obj_set_size(creativeTopBtn, 112, 44);
     lv_obj_set_style_bg_color(creativeTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(creativeTopBtn, 8, 0);
-    lv_obj_align(creativeTopBtn, LV_ALIGN_CENTER, -74, 0);
+    lv_obj_align(creativeTopBtn, LV_ALIGN_LEFT_MID, 318, 0);
     lv_obj_add_event_cb(creativeTopBtn, onCreativeTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *creativeLbl = lv_label_create(creativeTopBtn);
     lv_label_set_text(creativeLbl, LV_SYMBOL_EDIT "  Creative");
-    lv_obj_set_style_text_font(creativeLbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(creativeLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(creativeLbl);
 
     purchasedTopBtn = lv_button_create(top);
-    lv_obj_set_size(purchasedTopBtn, 142, 44);
+    lv_obj_set_size(purchasedTopBtn, 124, 44);
     lv_obj_set_style_bg_color(purchasedTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(purchasedTopBtn, 8, 0);
-    lv_obj_align(purchasedTopBtn, LV_ALIGN_CENTER, 72, 0);
+    lv_obj_align(purchasedTopBtn, LV_ALIGN_LEFT_MID, 438, 0);
     lv_obj_add_event_cb(purchasedTopBtn, onPurchasedTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *purchasedLbl = lv_label_create(purchasedTopBtn);
     lv_label_set_text(purchasedLbl, LV_SYMBOL_AUDIO "  Purchased");
-    lv_obj_set_style_text_font(purchasedLbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_font(purchasedLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(purchasedLbl);
 
     statusLabel = lv_label_create(top);
     lv_label_set_text(statusLabel, "Connecting...");
+    lv_label_set_long_mode(statusLabel, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(statusLabel, 200);
     lv_obj_set_style_text_font(statusLabel, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(statusLabel, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_align(statusLabel, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(statusLabel, LV_ALIGN_RIGHT_MID, -20, 0);
 
     // Invisible dev tap-zone over the right end of the title bar (5 fast taps -> dev sheet).
@@ -2513,6 +2858,16 @@ static void buildScreen() {
         }, LV_EVENT_DELETE, nullptr);
     }
 
+    // Swipe left/right anywhere on the screen to page the library, the gesture
+    // kids reach for first. Ignored while a modal/detail view is open so it
+    // doesn't fight their scrolling.
+    lv_obj_add_event_cb(lv_screen_active(), [](lv_event_t *e) {
+        if (cardDetail || filterModal || seriesModal || npModal || devModal) return;
+        lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+        if (dir == LV_DIR_LEFT)       onNext(nullptr);
+        else if (dir == LV_DIR_RIGHT) onPrev(nullptr);
+    }, LV_EVENT_GESTURE, nullptr);
+
     bootSplash = lv_obj_create(scr);
     lv_obj_set_size(bootSplash, LCD_W, LCD_H);
     lv_obj_align(bootSplash, LV_ALIGN_TOP_LEFT, 0, 0);
@@ -2652,7 +3007,7 @@ static bool loadCachedLibraryView(const char *statusText) {
     String sig;
     std::vector<CardMeta> cards;
     if (!sdcache::loadManifest(sig, cards) || cards.empty()) return false;
-    libraryCards = std::move(cards);
+    replaceLibraryCardsFrom(cards);
     int targetPage = restorePage;
     restorePage = 0;
     applyLibraryView(targetPage);
@@ -2680,6 +3035,9 @@ static void tickBoot() {
             // Disable WiFi power save — keeps PHY active so it doesn't
             // need to re-init (and allocate timers) while TLS uses internal SRAM
             esp_wifi_set_ps(WIFI_PS_NONE);
+            // Start SNTP so the Yoto client has a real wall clock for absolute
+            // token expiry (survives reboots / the millis() wrap). Non-blocking.
+            configTime(0, 0, "pool.ntp.org", "time.nist.gov");
             // Start ElegantOTA web server — browse to http://<IP>/update
             ElegantOTA.begin(&otaServer);
             otaServer.begin();
@@ -2894,6 +3252,20 @@ void loop() {
         processManifestResult(std::move(cards), ok);
     }
 
+    if (netVolumeReady) {
+        xSemaphoreTake(netVolumeMtx, portMAX_DELAY);
+        YotoVolumeState state = netVolumeState;
+        bool ok = netVolumeOk;
+        netVolumeReady = false;
+        xSemaphoreGive(netVolumeMtx);
+        if (ok) {
+            if (state.maxKnown) npMaxVolume = state.maxVolumeLimit;
+            if (state.currentVolume >= 0) npVolume = state.currentVolume;
+            npVolume = clampNpVolume(npVolume);
+            updateNpVolumeLabel();
+        }
+    }
+
     // Page covers result — refresh visible tiles
     if (netPageReady) {
         int page = netPageNum;
@@ -2906,11 +3278,17 @@ void loop() {
             for (int i = 0; i < count; i++) {
                 const String &id = visibleCardAt(start + i).id;
                 if (slotImg[i] && slotId[i] == id && isCovered(id)) {
-                    const lv_image_dsc_t *src = &coverCache[id]->dsc;
-                    lv_image_cache_drop(src);
-                    lv_image_set_src(slotImg[i], NULL);
-                    lv_image_set_src(slotImg[i], src);
-                    lv_obj_invalidate(slotImg[i]);
+                    xSemaphoreTake(coverCacheMtx, portMAX_DELAY);
+                    auto it = coverCache.find(id);
+                    const lv_image_dsc_t *src =
+                        (it != coverCache.end() && it->second) ? &it->second->dsc : nullptr;
+                    if (src) {
+                        lv_image_cache_drop(src);
+                        lv_image_set_src(slotImg[i], NULL);
+                        lv_image_set_src(slotImg[i], src);
+                        lv_obj_invalidate(slotImg[i]);
+                    }
+                    xSemaphoreGive(coverCacheMtx);
                 }
             }
             lv_label_set_text(statusLabel, "Ready");
