@@ -56,6 +56,7 @@ struct YotoCard {
     String category;
     String language;
     String shareType;
+    String playbackType;
     String series;
     int sequenceNumber; // -1 if unset
     int duration;       // seconds, 0 if unset

@@ -11,8 +11,6 @@
 #include <esp_wifi.h>
 #include <esp_heap_caps.h>
 #include <HTTPClient.h>
-#include <WebServer.h>
-#include <ElegantOTA.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <vector>
@@ -43,6 +41,7 @@ static const uint32_t DETAIL_COVER_TLS_MIN_INTERNAL = 90000;
 static const int GRID_COLS = 4;
 static const int GRID_ROWS = 2;
 static const int PAGE_SIZE = GRID_COLS * GRID_ROWS;
+static const int RAIL_W = 34;   // alphabet quick-jump rail width (right edge)
 
 SET_LOOP_TASK_STACK_SIZE(12288);
 
@@ -228,7 +227,7 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data) {
 String currentAuthor = "";       // empty = all authors
 String currentSeries = "";       // empty = no series filter
 String currentSort = "title";    // title | title_desc | author
-String currentSource = "";      // empty | creative | purchased | recent | new
+String currentSource = "";      // empty | creative | purchased | podcasts | recent | new
 
 // ---------- Background network task ----------
 // All HTTP I/O runs here on core 0 so the LVGL UI loop on core 1 never blocks.
@@ -468,6 +467,7 @@ static void netTaskFn(void *) {
                     meta.author = yc.author;
                     meta.coverUrl = yc.coverUrl;
                     meta.shareType = yc.shareType;
+                    meta.playbackType = yc.playbackType;
                     meta.series = yc.series;
                     meta.sequenceNumber = yc.sequenceNumber;
                     meta.duration = yc.duration;
@@ -691,6 +691,7 @@ static std::set<String> noCoverIds;
 
 static int currentPage = 0;
 static int restorePage = 0;
+static int lastNavDir = 1;   // page-change direction (+1 next / -1 prev) for slide-in
 static int pendingPage = -1;
 static bool loading = false;
 static bool cacheFillInFlight = false;
@@ -708,6 +709,7 @@ static lv_obj_t *statusLabel = nullptr;
 static lv_obj_t *filterBtnLabel = nullptr;
 static lv_obj_t *creativeTopBtn = nullptr;
 static lv_obj_t *purchasedTopBtn = nullptr;
+static lv_obj_t *podcastsTopBtn = nullptr;
 static lv_obj_t *recentTopBtn = nullptr;
 static lv_obj_t *newTopBtn = nullptr;
 static lv_obj_t *bootSplash = nullptr;
@@ -719,8 +721,6 @@ static lv_obj_t *nowPlayingImg = nullptr;
 static lv_obj_t *nowPlayingLabel = nullptr;
 static String nowPlayingId = "";
 static String nowPlayingTitle = "";
-
-static WebServer otaServer(80);
 
 static const int THUMB_BYTES = THUMB_SIZE * THUMB_SIZE * 2;
 static const int DETAIL_COVER_BYTES = DETAIL_COVER_SIZE * DETAIL_COVER_SIZE * 2;
@@ -745,6 +745,10 @@ static bool isCreativeCard(const CardMeta &card) {
     return card.shareType == "myo" || card.shareType.length() == 0;
 }
 
+static bool isPodcastCard(const CardMeta &card) {
+    return card.playbackType.indexOf("podcast") >= 0;
+}
+
 static int recentRankFor(const String &id) {
     for (int i = 0; i < (int)recentCardIds.size(); i++) {
         if (recentCardIds[i] == id) return i;
@@ -755,6 +759,7 @@ static int recentRankFor(const String &id) {
 static bool cardMatchesSource(const CardMeta &card) {
     if (currentSource == "creative") return isCreativeCard(card);
     if (currentSource == "purchased") return !isCreativeCard(card);
+    if (currentSource == "podcasts") return isPodcastCard(card);
     if (currentSource == "recent") return recentRankFor(card.id) >= 0 || card.lastPlayedAt.length();
     if (currentSource == "new") return card.addedAt.length();
     return true;
@@ -1417,7 +1422,7 @@ static void renderGrid() {
                     lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
                 }
             }
-            
+
             auto it = coverCache.find(cm.id);
             if (it != coverCache.end() && it->second && it->second->data) {
                 lv_image_cache_drop(&it->second->dsc);
@@ -1437,7 +1442,7 @@ static void renderGrid() {
             char *oldTitle = (char *)lv_obj_get_user_data(cont);
             if (oldTitle) free(oldTitle);
             lv_obj_set_user_data(cont, strdup(cm.title.c_str()));
-            
+
             lv_obj_remove_flag(cont, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(cont, LV_OBJ_FLAG_HIDDEN);
@@ -1461,7 +1466,7 @@ static void flashBtn(lv_obj_t *b);
 //     [u8 id_len][id bytes][u8 title_len][title bytes]
 
 static String manifestSignature() {
-    return "library-v6";
+    return "library-v7";
 }
 
 static void updateFilterButtonLabel() {
@@ -1477,6 +1482,9 @@ static void updateFilterButtonLabel() {
     }
     if (purchasedTopBtn) {
         lv_obj_set_style_bg_color(purchasedTopBtn, lv_color_hex(currentSource == "purchased" ? 0x1f6feb : 0x30363d), 0);
+    }
+    if (podcastsTopBtn) {
+        lv_obj_set_style_bg_color(podcastsTopBtn, lv_color_hex(currentSource == "podcasts" ? 0xd29922 : 0x30363d), 0);
     }
     if (recentTopBtn) {
         lv_obj_set_style_bg_color(recentTopBtn, lv_color_hex(currentSource == "recent" ? 0x8957e5 : 0x30363d), 0);
@@ -1543,6 +1551,10 @@ static void loadUiState() {
     parseRecentHistory(p.getString("recent", ""));
     restorePage = max(0, (int)p.getInt("page", 0));
     p.end();
+    // Kid-first landing: if there's play history, open on the Recent shelf so
+    // the cards she replays most are on screen one (no scrolling 343 cards).
+    // applyLibraryView() falls back to the full library if Recent is empty.
+    if (!recentCardIds.empty()) { currentSource = "recent"; restorePage = 0; }
 }
 
 static void saveManifestNvs() {
@@ -1623,15 +1635,23 @@ static bool loadManifestNvs() {
 }
 
 static void applyLibraryView(int targetPage) {
-    visibleCardIdx.clear();
-    visibleCardIdx.reserve(libraryCards.size());
-
-    for (int i = 0; i < (int)libraryCards.size(); i++) {
-        const CardMeta &card = libraryCards[i];
-        if (!cardMatchesSource(card)) continue;
-        if (currentAuthor.length() && card.author != currentAuthor) continue;
-        if (currentSeries.length() && card.series != currentSeries) continue;
-        visibleCardIdx.push_back((uint16_t)i);
+    auto buildVisible = [&]() {
+        visibleCardIdx.clear();
+        visibleCardIdx.reserve(libraryCards.size());
+        for (int i = 0; i < (int)libraryCards.size(); i++) {
+            const CardMeta &card = libraryCards[i];
+            if (!cardMatchesSource(card)) continue;
+            if (currentAuthor.length() && card.author != currentAuthor) continue;
+            if (currentSeries.length() && card.series != currentSeries) continue;
+            visibleCardIdx.push_back((uint16_t)i);
+        }
+    };
+    buildVisible();
+    // Defaulted to Recent but nothing's been played yet: fall back to the full
+    // library so the first screen is never empty.
+    if (currentSource == "recent" && visibleCardIdx.empty()) {
+        currentSource = "";
+        buildVisible();
     }
 
     if (currentSource == "recent") {
@@ -1721,6 +1741,25 @@ static void processManifestResult(PsramVector<CardMeta> cards, bool ok) {
     hideBootSplash();
 }
 
+// One-shot slide-in when the page changes: offset the (already re-rendered)
+// grid by a few dozen px in the travel direction and ease it back to 0. Unlike
+// the carousel this animates once per page turn, not every scroll pixel, so
+// it's cheap and gives a clear sense of direction.
+static void gridAnimX(void *obj, int32_t v) {
+    lv_obj_set_style_translate_x((lv_obj_t *)obj, v, 0);
+}
+static void animateGridIn(int dir) {
+    if (!grid) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, grid);
+    lv_anim_set_exec_cb(&a, gridAnimX);
+    lv_anim_set_values(&a, dir * 48, 0);
+    lv_anim_set_duration(&a, 140);
+    lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
+    lv_anim_start(&a);
+}
+
 static void loadPage(int page) {
     loading = true;
     currentPage = page;
@@ -1729,10 +1768,12 @@ static void loadPage(int page) {
 
     // Render skeleton immediately (uses cache for covers already present).
     renderGrid();
+    animateGridIn(lastNavDir);
 
     if (visibleCardIdx.empty()) {
         if (currentSource == "recent") lv_label_set_text(statusLabel, "No recent plays");
         else if (currentSource == "new") lv_label_set_text(statusLabel, "No dated cards");
+        else if (currentSource == "podcasts") lv_label_set_text(statusLabel, "No podcasts");
         else lv_label_set_text(statusLabel, "No cards");
         loading = false;
         return;
@@ -1823,6 +1864,7 @@ static void goToPage(int target) {
         pendingPage = target;
         currentPage = target;
         renderGrid();
+        animateGridIn(lastNavDir);
         lv_label_set_text(statusLabel, "Loading...");
     } else {
         loadPage(target);
@@ -1831,6 +1873,7 @@ static void goToPage(int target) {
 
 static void onPrev(lv_event_t *) {
     flashBtn(prevBtn);
+    lastNavDir = -1;
     int p = (pendingPage >= 0 ? pendingPage : currentPage);
     int total = maxPageCount();
     if (total <= 1) return;
@@ -1838,6 +1881,7 @@ static void onPrev(lv_event_t *) {
 }
 static void onNext(lv_event_t *) {
     flashBtn(nextBtn);
+    lastNavDir = 1;
     int p = (pendingPage >= 0 ? pendingPage : currentPage);
     int total = maxPageCount();
     if (total <= 1) return;
@@ -1904,6 +1948,10 @@ static void onCreativeTop(lv_event_t *) {
 
 static void onPurchasedTop(lv_event_t *) {
     setSourceFilter("purchased");
+}
+
+static void onPodcastsTop(lv_event_t *) {
+    setSourceFilter("podcasts");
 }
 
 static void onRecentTop(lv_event_t *) {
@@ -1987,9 +2035,11 @@ static void buildFilterModal(const std::vector<AuthorInfo> &authors, const std::
 
     int creativeCount = 0;
     int purchasedCount = 0;
+    int podcastCount = 0;
     for (const auto &c : libraryCards) {
         if (isCreativeCard(c)) creativeCount++;
         else purchasedCount++;
+        if (isPodcastCard(c)) podcastCount++;
     }
 
     lv_list_add_text(list, "Type");
@@ -2006,6 +2056,13 @@ static void buildFilterModal(const std::vector<AuthorInfo> &authors, const std::
     char *purchasedStr = strdup("purchased");
     lv_obj_add_event_cb(purchasedBtn, onSourcePick, LV_EVENT_CLICKED, purchasedStr);
     lv_obj_add_event_cb(purchasedBtn, freePickStr, LV_EVENT_DELETE, purchasedStr);
+
+    char podcastsLabel[64];
+    snprintf(podcastsLabel, sizeof(podcastsLabel), "Podcasts  (%d)", podcastCount);
+    lv_obj_t *podcastsBtn = lv_list_add_button(list, LV_SYMBOL_AUDIO, podcastsLabel);
+    char *podcastsStr = strdup("podcasts");
+    lv_obj_add_event_cb(podcastsBtn, onSourcePick, LV_EVENT_CLICKED, podcastsStr);
+    lv_obj_add_event_cb(podcastsBtn, freePickStr, LV_EVENT_DELETE, podcastsStr);
 
     if (series.size()) {
         lv_list_add_text(list, "Series");
@@ -2169,6 +2226,7 @@ static void devShowInfo(lv_event_t *) {
     libraryEstimate += card.id.length() + card.title.length() + card.author.length() +
                card.coverUrl.length() + card.description.length() +
                card.category.length() + card.language.length() + card.shareType.length() +
+               card.playbackType.length() +
                card.series.length() + card.addedAt.length() + card.lastPlayedAt.length() + 11;
     }
     for (const auto &id : recentCardIds) libraryEstimate += id.length() + 1;
@@ -2350,7 +2408,7 @@ static void updateNowPlayingBar() {
     if (nowPlayingTitle.length()) {
         if (nowPlayingLabel) lv_label_set_text_fmt(nowPlayingLabel, LV_SYMBOL_PLAY "  %s", nowPlayingTitle.c_str());
     } else {
-        if (nowPlayingLabel) lv_label_set_text(nowPlayingLabel, LV_SYMBOL_AUDIO "  Tap for player status");
+        if (nowPlayingLabel) lv_label_set_text(nowPlayingLabel, LV_SYMBOL_AUDIO "  Player");
     }
 
     if (!nowPlayingImg) return;
@@ -2606,8 +2664,7 @@ static void buildSeriesModal(const std::vector<SeriesDetail> &series) {
 }
 
 // ---------- Prev/Next tap feedback ----------
-static void resetBtnColor(lv_timer_t *t) {
-    lv_obj_t *b = (lv_obj_t *)lv_timer_get_user_data(t);
+static void resetBtnColor(lv_timer_t *t) {    lv_obj_t *b = (lv_obj_t *)lv_timer_get_user_data(t);
     if (b) lv_obj_set_style_bg_color(b, lv_color_hex(0x21262d), 0);
     lv_timer_delete(t);
 }
@@ -2617,6 +2674,27 @@ static void flashBtn(lv_obj_t *b) {
     lv_obj_set_style_bg_color(b, lv_color_hex(0x58a6ff), 0);
     lv_timer_t *t = lv_timer_create(resetBtnColor, 180, b);
     lv_timer_set_repeat_count(t, 1);
+}
+
+// Alphabet quick-jump: go to the page holding the first card whose title sorts
+// at/after the tapped letter. Most meaningful in A-Z (title) order, but works
+// on any ordering as a "scan to here" jump.
+static void jumpToLetter(char want) {
+    if (visibleCardIdx.empty()) return;
+    int target = -1;
+    for (int i = 0; i < (int)visibleCardIdx.size(); i++) {
+        const String &t = visibleCardAt(i).title;
+        char c = t.length() ? (char)toupper((unsigned char)t[0]) : '#';
+        if (c >= want) { target = i; break; }
+    }
+    if (target < 0) target = (int)visibleCardIdx.size() - 1;
+    int page = target / PAGE_SIZE;
+    lastNavDir = (page >= currentPage) ? 1 : -1;
+    goToPage(page);
+}
+static void onLetterTap(lv_event_t *e) {
+    char c = (char)(intptr_t)lv_event_get_user_data(e);
+    jumpToLetter(c);
 }
 
 static void buildScreen() {
@@ -2636,64 +2714,75 @@ static void buildScreen() {
     lv_obj_align(top, LV_ALIGN_TOP_MID, 0, 0);
 
     lv_obj_t *homeBtn = lv_button_create(top);
-    lv_obj_set_size(homeBtn, 92, 44);
+    lv_obj_set_size(homeBtn, 84, 44);
     lv_obj_set_style_bg_color(homeBtn, lv_color_hex(0x21262d), 0);
     lv_obj_set_style_radius(homeBtn, 8, 0);
     lv_obj_align(homeBtn, LV_ALIGN_LEFT_MID, 12, 0);
     lv_obj_add_event_cb(homeBtn, onHomeClick, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *homeLbl = lv_label_create(homeBtn);
-    lv_label_set_text(homeLbl, LV_SYMBOL_HOME "  Home");
+    lv_label_set_text(homeLbl, LV_SYMBOL_HOME " Home");
     lv_obj_set_style_text_font(homeLbl, &lv_font_montserrat_16, 0);
     lv_obj_center(homeLbl);
 
     recentTopBtn = lv_button_create(top);
-    lv_obj_set_size(recentTopBtn, 108, 44);
+    lv_obj_set_size(recentTopBtn, 94, 44);
     lv_obj_set_style_bg_color(recentTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(recentTopBtn, 8, 0);
-    lv_obj_align(recentTopBtn, LV_ALIGN_LEFT_MID, 112, 0);
+    lv_obj_align(recentTopBtn, LV_ALIGN_LEFT_MID, 104, 0);
     lv_obj_add_event_cb(recentTopBtn, onRecentTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *recentLbl = lv_label_create(recentTopBtn);
-    lv_label_set_text(recentLbl, LV_SYMBOL_PLAY "  Recent");
+    lv_label_set_text(recentLbl, LV_SYMBOL_PLAY " Recent");
     lv_obj_set_style_text_font(recentLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(recentLbl);
 
     newTopBtn = lv_button_create(top);
-    lv_obj_set_size(newTopBtn, 82, 44);
+    lv_obj_set_size(newTopBtn, 72, 44);
     lv_obj_set_style_bg_color(newTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(newTopBtn, 8, 0);
-    lv_obj_align(newTopBtn, LV_ALIGN_LEFT_MID, 228, 0);
+    lv_obj_align(newTopBtn, LV_ALIGN_LEFT_MID, 206, 0);
     lv_obj_add_event_cb(newTopBtn, onNewTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *newLbl = lv_label_create(newTopBtn);
-    lv_label_set_text(newLbl, LV_SYMBOL_PLUS "  New");
+    lv_label_set_text(newLbl, LV_SYMBOL_PLUS " New");
     lv_obj_set_style_text_font(newLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(newLbl);
 
     creativeTopBtn = lv_button_create(top);
-    lv_obj_set_size(creativeTopBtn, 112, 44);
+    lv_obj_set_size(creativeTopBtn, 94, 44);
     lv_obj_set_style_bg_color(creativeTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(creativeTopBtn, 8, 0);
-    lv_obj_align(creativeTopBtn, LV_ALIGN_LEFT_MID, 318, 0);
+    lv_obj_align(creativeTopBtn, LV_ALIGN_LEFT_MID, 286, 0);
     lv_obj_add_event_cb(creativeTopBtn, onCreativeTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *creativeLbl = lv_label_create(creativeTopBtn);
-    lv_label_set_text(creativeLbl, LV_SYMBOL_EDIT "  Creative");
+    lv_label_set_text(creativeLbl, LV_SYMBOL_EDIT " Creative");
     lv_obj_set_style_text_font(creativeLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(creativeLbl);
 
     purchasedTopBtn = lv_button_create(top);
-    lv_obj_set_size(purchasedTopBtn, 124, 44);
+    lv_obj_set_size(purchasedTopBtn, 112, 44);
     lv_obj_set_style_bg_color(purchasedTopBtn, lv_color_hex(0x30363d), 0);
     lv_obj_set_style_radius(purchasedTopBtn, 8, 0);
-    lv_obj_align(purchasedTopBtn, LV_ALIGN_LEFT_MID, 438, 0);
+    lv_obj_align(purchasedTopBtn, LV_ALIGN_LEFT_MID, 388, 0);
     lv_obj_add_event_cb(purchasedTopBtn, onPurchasedTop, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *purchasedLbl = lv_label_create(purchasedTopBtn);
-    lv_label_set_text(purchasedLbl, LV_SYMBOL_AUDIO "  Purchased");
+    lv_label_set_text(purchasedLbl, LV_SYMBOL_AUDIO " Purchased");
     lv_obj_set_style_text_font(purchasedLbl, &lv_font_montserrat_14, 0);
     lv_obj_center(purchasedLbl);
+
+    podcastsTopBtn = lv_button_create(top);
+    lv_obj_set_size(podcastsTopBtn, 104, 44);
+    lv_obj_set_style_bg_color(podcastsTopBtn, lv_color_hex(0x30363d), 0);
+    lv_obj_set_style_radius(podcastsTopBtn, 8, 0);
+    lv_obj_align(podcastsTopBtn, LV_ALIGN_LEFT_MID, 508, 0);
+    lv_obj_add_event_cb(podcastsTopBtn, onPodcastsTop, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *podcastsLbl = lv_label_create(podcastsTopBtn);
+    lv_label_set_text(podcastsLbl, LV_SYMBOL_AUDIO " Podcasts");
+    lv_obj_set_style_text_font(podcastsLbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(podcastsLbl);
 
     statusLabel = lv_label_create(top);
     lv_label_set_text(statusLabel, "Connecting...");
     lv_label_set_long_mode(statusLabel, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(statusLabel, 200);
+    lv_obj_set_width(statusLabel, 160);
     lv_obj_set_style_text_font(statusLabel, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(statusLabel, lv_color_hex(0x8b949e), 0);
     lv_obj_set_style_text_align(statusLabel, LV_TEXT_ALIGN_RIGHT, 0);
@@ -2740,45 +2829,51 @@ static void buildScreen() {
     lv_obj_set_style_text_color(pageLabel, lv_color_hex(0xc9d1d9), 0);
     lv_obj_align(pageLabel, LV_ALIGN_CENTER, 0, 0);
 
-    // Now Playing Bar sits in a reserved 40px strip ABOVE the bottom bar so
-    // it never overlaps the card grid. Hidden until the user taps a tile.
-    nowPlayingBar = lv_obj_create(scr);
-    lv_obj_set_size(nowPlayingBar, LCD_W, 40);
-    lv_obj_align(nowPlayingBar, LV_ALIGN_BOTTOM_MID, 0, -60);
-    lv_obj_set_style_bg_color(nowPlayingBar, lv_color_hex(0x161b22), 0);
+    // Now-playing: a compact tappable pill on the right of the bottom bar
+    // (replaces the old full-width strip, which wasted a 40px row). Tap opens
+    // the player sheet; updateNowPlayingBar() fills the cover + title.
+    nowPlayingBar = lv_obj_create(bot);
+    lv_obj_set_size(nowPlayingBar, 300, 46);
+    lv_obj_align(nowPlayingBar, LV_ALIGN_RIGHT_MID, -12, 0);
+    lv_obj_set_style_bg_color(nowPlayingBar, lv_color_hex(0x21262d), 0);
+    lv_obj_set_style_bg_opa(nowPlayingBar, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(nowPlayingBar, 0, 0);
-    lv_obj_set_style_radius(nowPlayingBar, 0, 0);
-    lv_obj_set_style_pad_all(nowPlayingBar, 0, 0);
+    lv_obj_set_style_radius(nowPlayingBar, 10, 0);
+    lv_obj_set_style_pad_all(nowPlayingBar, 4, 0);
     lv_obj_remove_flag(nowPlayingBar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(nowPlayingBar, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(nowPlayingBar, onNowPlayingTap, LV_EVENT_CLICKED, nullptr);
 
     nowPlayingImg = lv_image_create(nowPlayingBar);
-    lv_obj_set_size(nowPlayingImg, 32, 32);
-    lv_image_set_scale(nowPlayingImg, 57);
+    lv_obj_set_size(nowPlayingImg, 36, 36);
+    lv_image_set_scale(nowPlayingImg, 36 * 256 / THUMB_SIZE);
     lv_obj_set_style_bg_color(nowPlayingImg, lv_color_hex(0x2a313a), 0);
     lv_obj_set_style_bg_opa(nowPlayingImg, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(nowPlayingImg, 5, 0);
-    lv_obj_align(nowPlayingImg, LV_ALIGN_LEFT_MID, 18, 0);
+    lv_obj_set_style_radius(nowPlayingImg, 6, 0);
+    lv_obj_set_style_clip_corner(nowPlayingImg, true, 0);
+    lv_obj_align(nowPlayingImg, LV_ALIGN_LEFT_MID, 0, 0);
 
     nowPlayingLabel = lv_label_create(nowPlayingBar);
-    lv_label_set_text(nowPlayingLabel, LV_SYMBOL_AUDIO "  Tap for player status");
+    lv_label_set_text(nowPlayingLabel, LV_SYMBOL_AUDIO "  Player");
     lv_label_set_long_mode(nowPlayingLabel, LV_LABEL_LONG_DOT);
-    lv_obj_set_width(nowPlayingLabel, LCD_W - 80);
+    lv_obj_set_width(nowPlayingLabel, 240);
+    lv_obj_set_style_text_font(nowPlayingLabel, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_align(nowPlayingLabel, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_align(nowPlayingLabel, LV_ALIGN_LEFT_MID, 60, 0);
+    lv_obj_align(nowPlayingLabel, LV_ALIGN_LEFT_MID, 44, 0);
 
-    // Grid: pre-allocate slots
+    // Grid: pre-allocate slots. Uses the full height down to the bottom bar
+    // (the 40px now-playing strip was reclaimed) and leaves RAIL_W on the right
+    // for the alphabet rail.
     grid = lv_obj_create(scr);
-    lv_obj_set_size(grid, LCD_W, LCD_H - 60 - 40 - 60);
-    lv_obj_align(grid, LV_ALIGN_TOP_MID, 0, 60);
+    lv_obj_set_size(grid, LCD_W - RAIL_W, LCD_H - 60 - 60);
+    lv_obj_align(grid, LV_ALIGN_TOP_LEFT, 0, 60);
     lv_obj_set_style_bg_opa(grid, 0, 0);
     lv_obj_set_style_border_width(grid, 0, 0);
     lv_obj_set_style_pad_all(grid, 0, 0);
     lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
 
-    int cellW = LCD_W / GRID_COLS;
-    int cellH = (LCD_H - 60 - 40 - 60) / GRID_ROWS;
+    int cellW = (LCD_W - RAIL_W) / GRID_COLS;
+    int cellH = (LCD_H - 60 - 60) / GRID_ROWS;
 
     for (int i = 0; i < PAGE_SIZE; i++) {
         int col = i % GRID_COLS;
@@ -2788,7 +2883,7 @@ static void buildScreen() {
         lv_obj_set_size(cont, cellW - 16, cellH - 8);
         lv_obj_set_pos(cont, col * cellW + 8, row * cellH + 4);
         lv_obj_set_style_bg_color(cont, lv_color_hex(0x1c2128), 0);
-        lv_obj_set_style_border_width(cont, 1, 0);
+        lv_obj_set_style_border_width(cont, 0, 0);
         lv_obj_set_style_border_color(cont, lv_color_hex(0x2d333b), 0);
         lv_obj_set_style_radius(cont, 12, 0);
         lv_obj_remove_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
@@ -2858,15 +2953,34 @@ static void buildScreen() {
         }, LV_EVENT_DELETE, nullptr);
     }
 
-    // Swipe left/right anywhere on the screen to page the library, the gesture
-    // kids reach for first. Ignored while a modal/detail view is open so it
-    // doesn't fight their scrolling.
-    lv_obj_add_event_cb(lv_screen_active(), [](lv_event_t *e) {
-        if (cardDetail || filterModal || seriesModal || npModal || devModal) return;
-        lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-        if (dir == LV_DIR_LEFT)       onNext(nullptr);
-        else if (dir == LV_DIR_RIGHT) onPrev(nullptr);
-    }, LV_EVENT_GESTURE, nullptr);
+    // Alphabet quick-jump rail down the right edge. Tap a letter to jump to the
+    // page holding the first card at/after it — collapses a 343-card scan to one
+    // tap. Letters are full-width tap targets with extra click area for kids.
+    lv_obj_t *rail = lv_obj_create(scr);
+    lv_obj_set_size(rail, RAIL_W, LCD_H - 60 - 60);
+    lv_obj_align(rail, LV_ALIGN_TOP_RIGHT, 0, 60);
+    lv_obj_set_style_bg_color(rail, lv_color_hex(0x161b22), 0);
+    lv_obj_set_style_bg_opa(rail, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(rail, 0, 0);
+    lv_obj_set_style_radius(rail, 0, 0);
+    lv_obj_set_style_pad_ver(rail, 6, 0);
+    lv_obj_set_style_pad_hor(rail, 0, 0);
+    lv_obj_remove_flag(rail, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_flex_flow(rail, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(rail, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    for (char c = 'A'; c <= 'Z'; c++) {
+        lv_obj_t *ll = lv_label_create(rail);
+        char s[2] = { c, 0 };
+        lv_label_set_text(ll, s);
+        lv_obj_set_style_text_color(ll, lv_color_hex(0x8b949e), 0);
+        lv_obj_set_style_text_font(ll, &lv_font_montserrat_12, 0);
+        lv_obj_set_width(ll, RAIL_W);
+        lv_obj_set_style_text_align(ll, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_add_flag(ll, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_ext_click_area(ll, 6);
+        lv_obj_set_user_data(ll, (void *)(intptr_t)c);
+        lv_obj_add_event_cb(ll, onLetterTap, LV_EVENT_CLICKED, nullptr);
+    }
 
     bootSplash = lv_obj_create(scr);
     lv_obj_set_size(bootSplash, LCD_W, LCD_H);
@@ -3038,10 +3152,6 @@ static void tickBoot() {
             // Start SNTP so the Yoto client has a real wall clock for absolute
             // token expiry (survives reboots / the millis() wrap). Non-blocking.
             configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-            // Start ElegantOTA web server — browse to http://<IP>/update
-            ElegantOTA.begin(&otaServer);
-            otaServer.begin();
-            Serial.println("[ota] ElegantOTA ready at /update");
             lv_label_set_text(statusLabel, "Authenticating...");
             enterStage(BOOT_AUTH);
             return;
@@ -3373,7 +3483,4 @@ void loop() {
         lastCacheFill = millis();
         backgroundCacheFill();
     }
-
-    otaServer.handleClient();
-    ElegantOTA.loop();
 }

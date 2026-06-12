@@ -233,8 +233,8 @@ bool saveManifest(const String &sig, const CardMeta *cards, size_t count) {
     if (sig.length() > 255) return false;
     FsFile f = sd.open(kManifestPath, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) return false;
-    // Version byte (6 = lightweight full library plus timestamp fields)
-    uint8_t version = 6;
+    // Version byte (7 = lightweight full library plus timestamps and playback type)
+    uint8_t version = 7;
     f.write(&version, 1);
     writeStr(f, sig);
     uint16_t n = (uint16_t)min((size_t)0xFFFF, count);
@@ -247,6 +247,7 @@ bool saveManifest(const String &sig, const CardMeta *cards, size_t count) {
         writeStr(f, c.author);
         writeStr(f, c.coverUrl);
         writeStr(f, c.shareType);
+        writeStr(f, c.playbackType);
         writeStr(f, c.series);
         int16_t seq = (int16_t)c.sequenceNumber;
         uint8_t sb[2] = { (uint8_t)(seq & 0xFF), (uint8_t)((uint16_t)seq >> 8) };
@@ -275,7 +276,7 @@ bool loadManifest(String &outSig, std::vector<CardMeta> &out) {
     uint8_t version = 0;
     if (f.read(&version, 1) != 1) { f.close(); return false; }
 
-    if (version == 2 || version == 3 || version == 4 || version == 5 || version == 6) {
+    if (version == 2 || version == 3 || version == 4 || version == 5 || version == 6 || version == 7) {
         // New format with author/coverUrl/series
         if (!readStr(f, outSig)) { f.close(); return false; }
         uint8_t nb[2];
@@ -295,6 +296,9 @@ bool loadManifest(String &outSig, std::vector<CardMeta> &out) {
                 }
             } else if (version >= 5) {
                 if (!readStr(f, m.shareType)) { f.close(); return false; }
+            }
+            if (version >= 7) {
+                if (!readStr(f, m.playbackType)) { f.close(); return false; }
             }
             if (!readStr(f, m.series)) { f.close(); return false; }
             if (version >= 3) {

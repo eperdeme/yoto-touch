@@ -2,7 +2,7 @@
 //
 // All paths live under /yoto/ on the SD root:
 //   /yoto/covers/<cardId>.565   raw 120x120 RGB565 (28,800 bytes)
-//   /yoto/manifest.bin          [u8 sig_len][sig][u16 n]{[u8 idlen][id][u8 titlelen][title]}*
+//   /yoto/manifest.bin          versioned binary library metadata
 //
 // Read paths are stateless and synchronous. Writes are best-effort and never
 // block longer than ~100 ms (SPI SD on this board).
@@ -20,6 +20,7 @@ struct CardMeta {
     String category;
     String language;
     String shareType;
+    String playbackType;
     String series;
     int sequenceNumber = -1;
     int duration = 0;

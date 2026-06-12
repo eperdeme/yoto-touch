@@ -625,6 +625,9 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["contentId"] = true;
     v["id"] = true;
     v["shareType"] = true;
+    v["playbackType"] = true;
+    v["contentType"] = true;
+    v["type"] = true;
     v["title"] = true;
     v["name"] = true;
     v["metadata"]["author"] = true;
@@ -636,6 +639,9 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["metadata"]["series"] = true;
     v["metadata"]["sequence_number"] = true;
     v["metadata"]["duration"] = true;
+    v["metadata"]["playbackType"] = true;
+    v["metadata"]["contentType"] = true;
+    v["metadata"]["type"] = true;
 
     v["content"]["cardId"] = true;
     v["content"]["contentId"] = true;
@@ -646,6 +652,8 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["content"]["cover"]["imageS"] = true;
     v["content"]["cover"]["imageL"] = true;
     v["content"]["playbackType"] = true;
+    v["content"]["contentType"] = true;
+    v["content"]["type"] = true;
     v["content"]["metadata"]["author"] = true;
     v["content"]["metadata"]["cover"]["imageS"] = true;
     v["content"]["metadata"]["cover"]["imageL"] = true;
@@ -655,6 +663,9 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["content"]["metadata"]["series"] = true;
     v["content"]["metadata"]["sequence_number"] = true;
     v["content"]["metadata"]["duration"] = true;
+    v["content"]["metadata"]["playbackType"] = true;
+    v["content"]["metadata"]["contentType"] = true;
+    v["content"]["metadata"]["type"] = true;
 
     v["card"]["cardId"] = true;
     v["card"]["contentId"] = true;
@@ -667,6 +678,8 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["card"]["content"]["cover"]["imageS"] = true;
     v["card"]["content"]["cover"]["imageL"] = true;
     v["card"]["content"]["playbackType"] = true;
+    v["card"]["content"]["contentType"] = true;
+    v["card"]["content"]["type"] = true;
     v["card"]["metadata"]["author"] = true;
     v["card"]["metadata"]["cover"]["imageS"] = true;
     v["card"]["metadata"]["cover"]["imageL"] = true;
@@ -676,6 +689,9 @@ static void allowLibraryCardFields(JsonVariant v) {
     v["card"]["metadata"]["series"] = true;
     v["card"]["metadata"]["sequence_number"] = true;
     v["card"]["metadata"]["duration"] = true;
+    v["card"]["metadata"]["playbackType"] = true;
+    v["card"]["metadata"]["contentType"] = true;
+    v["card"]["metadata"]["type"] = true;
 
     allowTimestampFields(v);
     allowTimestampFields(v["metadata"]);
@@ -815,6 +831,22 @@ static void parseSeries(JsonObject meta, YotoCard &yc) {
         yc.series = meta["series"] | "";
         yc.sequenceNumber = meta["sequence_number"] | -1;
     }
+}
+
+static String playbackTypeFrom(JsonObject outer, JsonObject card, JsonObject meta) {
+    JsonObject content = nestedObject(card, "content");
+    JsonObject contentMeta = nestedObject(content, "metadata");
+    String type = firstString(outer, card, "playbackType", "contentType");
+    if (type.length()) return type;
+    type = firstString(content, contentMeta, "playbackType", "contentType");
+    if (type.length()) return type;
+    type = firstString(meta, outer, "playbackType", "contentType");
+    if (type.length()) return type;
+    type = firstString(content, contentMeta, "type");
+    if (type.length()) return type;
+    type = firstString(meta, card, "type");
+    if (type.length()) return type;
+    return jsonString(outer["type"]);
 }
 
 static bool spanContains(const char *start, size_t len, const String &needle) {
@@ -1062,6 +1094,8 @@ static bool parseLibraryCard(JsonObject outer, YotoCard &yc) {
     yc.description = "";
     yc.category = "";
     yc.language = "";
+    yc.playbackType = playbackTypeFrom(outer, card, meta);
+    yc.playbackType.toLowerCase();
     yc.duration = firstInt(meta, media, "duration", "durationSeconds");
     yc.sequenceNumber = -1;
     parseSeries(meta, yc);

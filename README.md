@@ -50,7 +50,7 @@ Uses the official Yoto API documented at <https://yoto.dev/api/>:
   decoded from PNG using pngle
 - **Player controls** — play, pause, resume, stop, volume
 - **Card detail view** — tap a card for description, chapter count, series info
-- **Filter & sort** — by author, series, title A-Z / Z-A
+- **Filter & sort** — by source, podcasts, author, series, title A-Z / Z-A
 - **Idle dimming** — backlight dims after 1 min, off after 5 min, wake on touch
 - **OTA updates** — ElegantOTA web server for firmware updates over WiFi
 - **Background prefetch** — adjacent pages pre-cached while idle
@@ -61,6 +61,9 @@ Uses the official Yoto API documented at <https://yoto.dev/api/>:
 purchased Yoto store cards (`shareType: "yoto"`), physically/digitally shared
 cards, and MYO cards. The firmware uses this as the primary catalogue source and
 parses only the fields needed for display and playback.
+
+Podcast content is separated into its own view when the library item exposes a
+podcast playback/content type such as `playbackType: "podcast"`.
 
 `GET /content/{cardId}` is still used only as best-effort enrichment for MYO
 cards. It is not reliable for purchased store cards because those content
