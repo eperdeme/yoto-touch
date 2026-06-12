@@ -16,6 +16,14 @@ firmware/lib/
 firmware/arduino/.pio/
 firmware/arduino/src/secrets.h
 
+# ESP-IDF (P4 port)
+firmware/build/
+firmware/main/secrets.h
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock
+firmware/managed_components/
+
 # Editor
 .vscode/
 .idea/

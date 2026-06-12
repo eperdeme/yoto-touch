@@ -2,41 +2,49 @@
 
 ## Architecture
 
-Standalone ESP32-S3 firmware (no companion server). The device talks directly
+Standalone ESP32 firmware (no companion server). The device talks directly
 to the Yoto cloud API over TLS from the ESP32.
 
-- **Dual-core split**: LVGL UI on core 1 (Arduino `loop()`), all network I/O
-  on core 0 via a FreeRTOS task (`netTaskFn`) with a command queue.
-- **Cover pipeline**: Yoto CDN URL → append `?width=144&quality=70` → HTTP GET
-  with redirect following → PNG decode via pngle → contain/letterbox RGB565
-  conversion → SD cache save → LVGL `lv_image_dsc_t` display.
-- **SD cache**: covers as raw RGB565 files, manifest as binary. All SD access
-  protected by `SdLock` RAII mutex (SPI bus shared between cores).
+**ACTIVE target: ESP32-P4 ESP-IDF port in `firmware/main/`.** The legacy
+ESP32-S3 Arduino firmware in `firmware/arduino/` is reference-only until the
+P4 port reaches feature parity, then it gets deleted.
+
+- **Dual-core split**: LVGL UI task on core 1 (esp_lvgl_port), all network I/O
+  on core 0 via a FreeRTOS task (`net_task.cpp`).
+- **Cover pipeline**: Yoto CDN URL → append `?width=240&quality=85` → HTTPS GET
+  (esp_http_client + esp_crt_bundle) with redirect following → PNG decode via
+  pngle → contain/letterbox RGB565 conversion → SD cache save → LVGL
+  `lv_image_dsc_t` display.
+- **SD cache**: covers as raw RGB565 files (`/sdcard/yoto/covers240/`),
+  manifest as binary (v8), card-detail JSON sidecars. All SD access protected
+  by `SdLock` RAII mutex.
 
 ## Hardware
 
-- **Board**: Elecrow CrowPanel 7" HMI — ESP32-S3-N4R8 (4 MB flash, 8 MB octal PSRAM)
-- **Display**: 800×480 RGB parallel panel, LVGL 9 direct-render mode, bounce buffer DMA
-- **Touch**: GT911 capacitive on I2C (SDA=19, SCL=20)
-- **SD card**: HSPI (CS=10, MOSI=11, SCK=12, MISO=13)
-- **Backlight**: GPIO 2, PWM dimming
-- **Serial**: CH343 USB-UART on `/dev/cu.wchusbserial110`
+- **Board**: Elecrow CrowPanel Advanced 9" HMI V1.2 — ESP32-P4 (16 MB flash,
+  32 MB hex PSRAM @200MHz)
+- **Display**: 1024×600 EK79007 MIPI-DSI (2 lanes @900Mbps, DPI 51MHz RGB565);
+  needs LDO ch3=2500mV + ch4=3300mV before DSI init
+- **Touch**: GT911 on I2C (SDA=45, SCL=46, RST=40, INT=42; addr 0x5D then 0x14)
+- **SD card**: SDMMC slot 0, 1-bit (CLK=43, CMD=44, D0=39)
+- **Backlight**: GPIO 31, LEDC 30kHz 11-bit, duty = brightness×18+200
+- **WiFi**: onboard ESP32-C6 over ESP-Hosted SDIO (esp_wifi_remote — standard
+  esp_wifi API works); slot 1 CMD=19 CLK=18 D0=14 D1=15, reset=32
 
 ## Build and Test
 
 ```bash
-cd firmware/arduino
+# From repo root (wraps idf.py; requires ESP-IDF 5.5+ at ~/esp/esp-idf):
+make build
+make fm PORT=/dev/cu.usbmodemXXXX   # flash + monitor
 
-# Build and flash
-pio run -t upload
-
-# Monitor serial output
-pio device monitor -p /dev/cu.wchusbserial110 -b 115200
+# Or directly:
+cd firmware && . ~/esp/esp-idf/export.sh && idf.py build flash monitor
 ```
 
-- PlatformIO with pioarduino fork (Arduino-ESP32 v3 / IDF v5)
-- Partition: `min_spiffs.csv` — two 1.875 MB OTA app slots, firmware ~90% flash
-- C++17 (`-std=gnu++17`)
+- ESP-IDF v5.5+, target `esp32p4`, managed components in `main/idf_component.yml`
+- Partition: `partitions.csv` — two 6 MB OTA app slots
+- C++17 (`gnu++17`); secrets in `firmware/main/secrets.h` (gitignored)
 - No unit tests — verify by flashing and monitoring serial output
 
 ## Conventions
