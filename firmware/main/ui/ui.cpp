@@ -32,11 +32,8 @@ static std::string s_authShownCode;
 
 static bool s_screenDimmed = false;
 static uint32_t s_lastPrefetchMs = 0;
-static uint32_t s_lastCacheFillMs = 0;
 static uint32_t s_lastDevPollMs = 0;
 static uint64_t s_lastLocalActionMs = 0;
-static bool s_cacheFillInFlight = false;
-static int s_cacheFillIndex = 0;
 
 static lv_obj_t *s_toastBox = nullptr;
 static lv_timer_t *s_toastTimer = nullptr;
@@ -451,8 +448,6 @@ static void uiPollTimerCb(lv_timer_t *) {
             g_app.restorePage = 0;
             ui_grid_apply_view(targetPage);
             ui_grid_set_status("Ready");
-            s_cacheFillIndex = 0;
-            s_cacheFillInFlight = false;
         } else {
             ui_grid_set_status(g_app.libraryCards.empty() ? "Sync failed" : "Offline cache");
         }
@@ -523,8 +518,6 @@ static void uiPollTimerCb(lv_timer_t *) {
     int fillIdx = -1;
     bool fillSaved = false;
     if (net_pop_cache_fill(fillIdx, fillSaved)) {
-        s_cacheFillInFlight = false;
-        s_cacheFillIndex = fillIdx + 1;
         if (fillSaved && !ui_grid_is_loading()) {
             ui_grid_set_status("Caching covers...");
         }
@@ -546,44 +539,6 @@ static void uiPollTimerCb(lv_timer_t *) {
         board_wifi_connected() && !s_authOverlay && (now - s_lastDevPollMs > 25000)) {
         s_lastDevPollMs = now;
         net_fetch_device_state();
-    }
-
-    // 9. Fast background SD cover cache warm-up in visible page order
-    if (!g_app.libraryCards.empty() && board_wifi_connected() && sdcache::ready() &&
-        !ui_grid_is_loading() && !ui_grid_has_pending_page() && !s_cacheFillInFlight &&
-        s_cacheFillIndex < (int)g_app.libraryCards.size() &&
-        (now - s_lastCacheFillMs > 80)) {
-        s_lastCacheFillMs = now;
-        const int visCount = (int)g_app.visibleCardIdx.size();
-        const int startVis = visCount > 0 ? ((g_app.currentPage * PAGE_SIZE) % visCount) : 0;
-        bool queued = false;
-        for (int off = 0; off < visCount; off++) {
-            int libIdx = g_app.visibleCardIdx[(startVis + off) % visCount];
-            if (libIdx < 0 || libIdx >= (int)g_app.libraryCards.size()) continue;
-            const CardMeta &c = g_app.libraryCards[libIdx];
-            if (!c.id.empty() && !c.coverUrl.empty() && !sdcache::hasCover(c.id)) {
-                s_cacheFillInFlight = true;
-                net_fill_cover(libIdx);
-                queued = true;
-                break;
-            }
-        }
-        if (!queued) {
-            for (int attempts = 0; attempts < (int)g_app.libraryCards.size(); attempts++) {
-                int idx = (s_cacheFillIndex + attempts) % (int)g_app.libraryCards.size();
-                const CardMeta &c = g_app.libraryCards[idx];
-                if (!c.id.empty() && !c.coverUrl.empty() && !sdcache::hasCover(c.id)) {
-                    s_cacheFillIndex = idx;
-                    s_cacheFillInFlight = true;
-                    net_fill_cover(idx);
-                    queued = true;
-                    break;
-                }
-            }
-            if (!queued) {
-                s_cacheFillIndex = (int)g_app.libraryCards.size();
-            }
-        }
     }
 }
 

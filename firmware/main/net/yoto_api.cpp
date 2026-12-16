@@ -1038,7 +1038,10 @@ static void cacheLibraryDetailSidecars(const char *json, size_t len) {
     forEachCardObject(json, len, [&](const char *objStart, size_t objLen) {
         std::string cardJson(objStart, objLen);
         std::string id = cardIdFromDetailJson(cardJson);
-        if (!id.empty() && sdcache::saveDetailJson(id, cardJson.c_str(), cardJson.size())) saved++;
+        if (!id.empty() && !sdcache::hasDetailJson(id) &&
+            sdcache::saveDetailJson(id, cardJson.c_str(), cardJson.size())) {
+            saved++;
+        }
         vTaskDelay(1);
         return true;
     });

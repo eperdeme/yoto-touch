@@ -186,6 +186,13 @@ static std::string detailPath(const std::string &id) {
     return detailsDir() + "/" + id + ".json";
 }
 
+bool hasDetailJson(const std::string &id) {
+    if (!s_ready || id.empty()) return false;
+    SdLock lk;
+    long size = fileSize(detailPath(id).c_str());
+    return size > 0 && size <= 64 * 1024;
+}
+
 bool loadDetailJson(const std::string &id, std::string &outJson) {
     outJson.clear();
     if (!s_ready || id.empty()) return false;

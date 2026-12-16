@@ -100,6 +100,10 @@ static int s_dumpDoneSeq = 0;
 static bool s_dumpOk = false;
 static std::string s_dumpJson;
 
+static std::atomic<uint32_t> s_bgFillGeneration{0};
+static std::atomic<int> s_bgFillLastPage{-1};
+static std::atomic<bool> s_bgFillDone{false};
+
 static void postStatus(const char *msg) {
     if (!s_mboxMtx) return;
     xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
@@ -201,6 +205,12 @@ static void syncLibraryNow() {
     s_manifestOk = ok;
     s_manifestReady = true;
     xSemaphoreGive(s_mboxMtx);
+
+    if (ok) {
+        s_bgFillLastPage.store(-1);
+        s_bgFillGeneration.fetch_add(1);
+        s_bgFillDone.store(false);
+    }
 }
 
 static void syncDevicesAndState() {
@@ -315,6 +325,61 @@ static bool fillOneCover(int index) {
         heap_caps_free(rgb);
     }
     return saved;
+}
+
+static void warmOneVisibleCoverOnCore0() {
+    static uint32_t lastGen = 0;
+    static int pos = 0;
+    static int checked = 0;
+
+    uint32_t gen = s_bgFillGeneration.load();
+    if (gen != lastGen) {
+        lastGen = gen;
+        pos = 0;
+        checked = 0;
+    }
+
+    int targetLibIdx = -1;
+    std::string cardId;
+    std::string coverUrl;
+    int visCount = 0;
+
+    app_state_lock();
+    visCount = (int)g_app.visibleCardIdx.size();
+    if (visCount > 0 && checked < visCount) {
+        int startVis = (g_app.currentPage * PAGE_SIZE) % visCount;
+        int offset = (startVis + pos) % visCount;
+        int idx = g_app.visibleCardIdx[offset];
+        if (idx >= 0 && idx < (int)g_app.libraryCards.size()) {
+            targetLibIdx = idx;
+            cardId = g_app.libraryCards[idx].id;
+            coverUrl = g_app.libraryCards[idx].coverUrl;
+        }
+        pos = (pos + 1) % visCount;
+        checked++;
+    }
+    app_state_unlock();
+
+    if (visCount <= 0) {
+        s_bgFillDone.store(true);
+        return;
+    }
+
+    if (targetLibIdx >= 0 && !cardId.empty() && !coverUrl.empty() && !sdcache::hasCover(cardId)) {
+        if (fillOneCover(targetLibIdx)) {
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_cacheFillIndex = targetLibIdx;
+            s_cacheFillSaved = true;
+            s_cacheFillReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        }
+    }
+
+    if (checked >= visCount) {
+        s_bgFillDone.store(true);
+    } else {
+        vTaskDelay(1);
+    }
 }
 
 static void handleCommand(const NetRequest &req) {
@@ -517,6 +582,12 @@ static void netTask(void *) {
             continue;
         }
 
+        // 4. Warm one missing cover per tick on Core 0 in visible-page order.
+        if (syncedOnBoot && board_wifi_connected() && sdcache::ready() && !s_bgFillDone.load()) {
+            warmOneVisibleCoverOnCore0();
+            continue;
+        }
+
         if (xQueueReceive(s_ctrlQueue, &req, pdMS_TO_TICKS(500)) == pdTRUE) {
             handleCommand(req);
         }
@@ -564,6 +635,10 @@ void net_fetch_device_state()                          { sendReq(NET_FETCH_DEVIC
 void net_fetch_manifest()                              { sendReq(NET_FETCH_MANIFEST); }
 void net_fetch_page(int page) {
     s_wantedPage.store(page);
+    if (s_bgFillLastPage.exchange(page) != page) {
+        s_bgFillGeneration.fetch_add(1);
+        s_bgFillDone.store(false);
+    }
     wakeWorker();
 }
 void net_fetch_detail(const std::string &cardId)       { sendReq(NET_FETCH_DETAIL, 0, cardId.c_str()); }

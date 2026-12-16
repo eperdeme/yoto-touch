@@ -44,6 +44,7 @@ bool saveDetailCover(const std::string &id, const uint8_t *buf, size_t buf_bytes
 bool hasDetailCover(const std::string &id);
 
 // Rich card detail JSON sidecars from /card/family/library.
+bool hasDetailJson(const std::string &id);
 bool loadDetailJson(const std::string &id, std::string &outJson);
 bool saveDetailJson(const std::string &id, const char *json, size_t len);
 bool loadDetailsSignature(std::string &outSignature);
