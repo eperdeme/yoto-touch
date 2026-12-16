@@ -17,6 +17,10 @@ tools/emu/.cache/
 tools/emu/build/
 web/firmware/
 web/screens/
+web/stable/
+web/unstable/
+web/release-notes/
+web/editions.json
 
 # Editor
 .vscode/

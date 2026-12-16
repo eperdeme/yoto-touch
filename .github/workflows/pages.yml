@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,12 +17,14 @@ concurrency:
 
 jobs:
   build-firmware:
-    name: Build ESP32-P4 Firmware
+    name: Build ESP32-P4 Firmware (main)
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:release-v5.5
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Build esp32p4 binaries (no secrets.h required)
         shell: bash
         run: |
@@ -42,11 +45,14 @@ jobs:
           retention-days: 1
 
   build-site:
-    name: Assemble Web Flasher Bundle
+    name: Assemble Dual-Channel Web Flasher
     needs: build-firmware
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - name: Cache LVGL v9.6.1
         uses: actions/cache@v4
         with:
@@ -57,14 +63,40 @@ jobs:
         with:
           name: esp32p4-bins
           path: _bins
-      - name: Stage firmware binaries for build_web.sh
+      - name: Stage main (unstable) firmware binaries
         run: |
           mkdir -p firmware/build/bootloader firmware/build/partition_table
           cp _bins/bootloader/bootloader.bin           firmware/build/bootloader/bootloader.bin
           cp _bins/partition_table/partition-table.bin firmware/build/partition_table/partition-table.bin
           cp _bins/ota_data_initial.bin                firmware/build/ota_data_initial.bin
           cp _bins/yoto_touch.bin                      firmware/build/yoto_touch.bin
-      - name: Render screenshots, stamp hashes, and validate installer
+      - name: Download latest GitHub Release for Stable channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          if INFO=$(gh release view --json tagName,publishedAt,url 2>/dev/null); then
+            TAG=$(echo "$INFO" | jq -r '.tagName')
+            PUB=$(echo "$INFO" | jq -r '.publishedAt // ""')
+            URL=$(echo "$INFO" | jq -r '.url // ""')
+            mkdir -p _stable_bins
+            if gh release download "$TAG" --dir _stable_bins --pattern '*.bin' && \
+               [ -f _stable_bins/bootloader.bin ] && \
+               [ -f _stable_bins/partition-table.bin ] && \
+               [ -f _stable_bins/ota_data_initial.bin ] && \
+               [ -f _stable_bins/yoto_touch.bin ]; then
+              echo "STABLE_BINS_DIR=$PWD/_stable_bins" >> "$GITHUB_ENV"
+              echo "STABLE_TAG=$TAG" >> "$GITHUB_ENV"
+              echo "STABLE_PUBLISHED_AT=$PUB" >> "$GITHUB_ENV"
+              echo "STABLE_URL=$URL" >> "$GITHUB_ENV"
+              echo "Using GitHub Release $TAG for Stable channel"
+            else
+              echo "Release $TAG is missing one or more .bin assets; falling back to main for Stable"
+            fi
+          else
+            echo "No GitHub Release published yet; Stable will track main"
+          fi
+      - name: Render screenshots, build channels, stamp hashes, and validate installer
         run: SKIP_FIRMWARE_BUILD=1 bash tools/build_web.sh
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

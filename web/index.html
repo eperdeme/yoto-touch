@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>yoto-touch — Web Installer &amp; USB Setup</title>
-  <link rel="stylesheet" href="style.css?v=cbd3d618dd8e7d97">
+  <link rel="stylesheet" href="style.css?v=08669818dfdfceca">
   <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -19,6 +19,7 @@
         <div class="hero-meta">
           <span class="pill" id="fw-version">Version: loading...</span>
           <span class="pill pill-green" id="serial-support-pill">Checking Web Serial...</span>
+          <a class="pill pill-link" id="releases-pill" href="https://github.com/eperdeme/yoto-touch/releases" target="_blank" rel="noreferrer">GitHub Releases</a>
         </div>
       </div>
 
@@ -57,16 +58,26 @@
       </div>
 
       <p class="muted">
-        Plug your CrowPanel Advanced 9" into your computer with a USB-C data cable, then click <strong>Install firmware</strong> and select the serial port.
+        Plug your CrowPanel Advanced 9" into your computer with a USB-C data cable, choose <strong>Stable</strong> (recommended) or <strong>Unstable</strong> (<code>main</code>), then click <strong>Install</strong> and select the serial port.
       </p>
 
+      <div class="channel-grid" id="channel-grid" role="radiogroup" aria-label="Firmware channel"></div>
+
       <div class="flash-actions">
-        <esp-web-install-button id="flash-button" manifest="manifest.json?v=0904a3033053e6bd">
+        <esp-web-install-button id="flash-button" manifest="manifest.json?v=7bc565754d5d265d">
           <button class="btn btn-primary" id="flash-activate" slot="activate">Install firmware</button>
           <span slot="unsupported">Use desktop Chrome or Edge to flash this board.</span>
           <span slot="not-allowed">This installer requires HTTPS or localhost.</span>
         </esp-web-install-button>
-        <span class="hint" id="manifest-info">Checking manifest.json...</span>
+        <span class="hint" id="manifest-info">Checking firmware catalogue...</span>
+      </div>
+
+      <div class="changelog-box" id="selected-changelog" hidden>
+        <div class="changelog-head">
+          <strong id="selected-changelog-title">Changelog</strong>
+          <a class="changelog-link" id="selected-changelog-link" href="https://github.com/eperdeme/yoto-touch/releases" target="_blank" rel="noreferrer">View on GitHub</a>
+        </div>
+        <div class="md-body" id="selected-changelog-body"></div>
       </div>
 
       <details class="note">
@@ -153,13 +164,31 @@
       </p>
     </section>
 
+    <section class="card" id="releases-section">
+      <div class="step-head step-head-split">
+        <div class="step-title-group">
+          <span class="step-num">04</span>
+          <div>
+            <p class="eyebrow">Release History</p>
+            <h2>Changelogs &amp; GitHub Releases</h2>
+          </div>
+        </div>
+        <a class="btn btn-small btn-ghost" href="https://github.com/eperdeme/yoto-touch/releases" target="_blank" rel="noreferrer">All Releases on GitHub</a>
+      </div>
+      <div class="release-list" id="release-list">
+        <p class="muted">Loading release history...</p>
+      </div>
+    </section>
+
     <footer class="footer">
       <a href="https://github.com/eperdeme/yoto-touch" target="_blank" rel="noreferrer">GitHub Repository</a>
+      <span>·</span>
+      <a href="https://github.com/eperdeme/yoto-touch/releases" target="_blank" rel="noreferrer">Releases</a>
       <span>·</span>
       <a href="https://yoto.dev/api/" target="_blank" rel="noreferrer">Yoto Developer Docs</a>
     </footer>
   </main>
 
-  <script type="module" src="installer.js?v=df6feae1818f93de"></script>
+  <script type="module" src="installer.js?v=6db8f718fff1dc19"></script>
 </body>
 </html>

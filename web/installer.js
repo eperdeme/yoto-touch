@@ -3,12 +3,17 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 const SERIAL_OPTIONS = { baudRate: 115200, bufferSize: 8192 };
+const DEFAULT_REPO = 'eperdeme/yoto-touch';
 
 let port = null;
 let reader = null;
 let writer = null;
 let reading = false;
 let lineWaiter = null;
+
+let catalogue = { repository: DEFAULT_REPO, editions: [] };
+let selectedEditionId = 'stable';
+const releaseBodyByTag = new Map();
 
 function appendLog(msg) {
   const box = byId('serial-log');
@@ -46,23 +51,388 @@ function setControlsEnabled(enabled) {
   pill.className = enabled ? 'conn-pill connected' : 'conn-pill';
 }
 
-async function initManifestInfo() {
+function appendInlineFormatted(parent, text) {
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) {
+      parent.append(document.createTextNode(text.slice(last, match.index)));
+    }
+    const tok = match[0];
+    if (tok.startsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = tok.slice(2, -2);
+      parent.append(strong);
+    } else {
+      const code = document.createElement('code');
+      code.textContent = tok.slice(1, -1);
+      parent.append(code);
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < text.length) {
+    parent.append(document.createTextNode(text.slice(last)));
+  }
+}
+
+function renderMarkdown(container, markdown) {
+  container.textContent = '';
+  const lines = String(markdown || '').replace(/\r/g, '').split('\n');
+  let list = null;
+
+  const flushList = () => {
+    if (list) {
+      container.append(list);
+      list = null;
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+    const headingMatch = line.match(/^(#{1,4})\s+(.*)$/);
+    if (headingMatch) {
+      flushList();
+      const level = Math.min(4, Math.max(2, headingMatch[1].length));
+      const h = document.createElement(`h${level}`);
+      appendInlineFormatted(h, headingMatch[2]);
+      container.append(h);
+      continue;
+    }
+    const bulletMatch = line.match(/^(?:[-*]|•)\s+(.*)$/);
+    if (bulletMatch) {
+      if (!list) list = document.createElement('ul');
+      const li = document.createElement('li');
+      appendInlineFormatted(li, bulletMatch[1]);
+      list.append(li);
+      continue;
+    }
+    flushList();
+    const p = document.createElement('p');
+    appendInlineFormatted(p, line);
+    container.append(p);
+  }
+  flushList();
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.valueOf())) return '';
+  return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+async function fetchJsonNoCache(url, headers = {}) {
+  const resp = await fetch(url, { cache: 'no-cache', headers });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
+
+async function fetchTextNoCache(url) {
+  const resp = await fetch(url, { cache: 'no-cache' });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.text();
+}
+
+function renderChannelCards() {
+  const grid = byId('channel-grid');
+  if (!grid) return;
+  grid.textContent = '';
+
+  for (const ed of catalogue.editions) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `channel-card${ed.id === selectedEditionId ? ' selected' : ''}`;
+    btn.setAttribute('role', 'radio');
+    btn.setAttribute('aria-checked', ed.id === selectedEditionId ? 'true' : 'false');
+    btn.dataset.editionId = ed.id;
+
+    const top = document.createElement('div');
+    top.className = 'channel-top';
+
+    const name = document.createElement('span');
+    name.className = 'channel-name';
+    name.textContent = ed.name;
+
+    const badge = document.createElement('span');
+    badge.className = `channel-badge ${ed.id === 'unstable' ? 'channel-badge-unstable' : 'channel-badge-stable'}`;
+    badge.textContent = ed.badge || (ed.id === 'unstable' ? 'Preview' : 'Recommended');
+
+    top.append(name, badge);
+
+    const ver = document.createElement('div');
+    ver.className = 'channel-ver';
+    ver.textContent = ed.id === 'unstable'
+      ? `v${ed.version}`
+      : `v${ed.version}${ed.released ? ' (GitHub Release)' : ' (current main)'}`;
+
+    const desc = document.createElement('div');
+    desc.className = 'channel-desc';
+    desc.textContent = ed.description || '';
+
+    btn.append(top, ver, desc);
+    btn.addEventListener('click', () => selectEdition(ed.id));
+    grid.append(btn);
+  }
+}
+
+async function updateSelectedChangelog(ed) {
+  const box = byId('selected-changelog');
+  const titleEl = byId('selected-changelog-title');
+  const linkEl = byId('selected-changelog-link');
+  const bodyEl = byId('selected-changelog-body');
+  if (!box || !titleEl || !linkEl || !bodyEl) return;
+
+  if (!ed) {
+    box.hidden = true;
+    return;
+  }
+
+  box.hidden = false;
+  if (ed.id === 'unstable') {
+    const ahead = Number(ed.commitsAhead || 0);
+    titleEl.textContent = ahead > 0
+      ? `Unstable changes since ${catalogue.editions.find((x) => x.id === 'stable')?.tag || 'Stable'} (${ahead})`
+      : `Unstable (${ed.commit || 'main'}) — Latest build`;
+    linkEl.textContent = ed.commit ? `Commit ${ed.commit}` : 'View commits on GitHub';
+    linkEl.href = ed.commitUrl || `https://github.com/${catalogue.repository}/commits/main`;
+
+    const lines = [];
+    if (Array.isArray(ed.changes) && ed.changes.length > 0) {
+      lines.push(...ed.changes.map((c) => `- ${c}`));
+    } else if (ed.commitSubject) {
+      lines.push(`- **${ed.commit || 'HEAD'}:** ${ed.commitSubject}`);
+      lines.push('', 'Matches the latest release on `main` right now — future unreleased commits on `main` will automatically appear here for testing.');
+    } else {
+      lines.push('No unreleased commits queued yet.');
+    }
+    renderMarkdown(bodyEl, lines.join('\n'));
+    return;
+  }
+
+  const tag = ed.tag || `v${ed.version}`;
+  titleEl.textContent = `What's new in ${tag}`;
+  linkEl.textContent = ed.released ? `GitHub Release ${tag}` : 'GitHub Releases';
+  linkEl.href = ed.releaseUrl || `https://github.com/${catalogue.repository}/releases`;
+
+  let md = releaseBodyByTag.get(tag) || '';
+  if (!md && ed.notesPath) {
+    try {
+      md = await fetchTextNoCache(ed.notesPath);
+    } catch (_) {}
+  }
+  if (!md) {
+    md = ed.description || 'See GitHub Releases for full details.';
+  }
+  renderMarkdown(bodyEl, md);
+}
+
+async function selectEdition(id) {
+  const ed = catalogue.editions.find((x) => x.id === id) || catalogue.editions[0];
+  if (!ed) return;
+  selectedEditionId = ed.id;
+
+  const flashBtn = byId('flash-button');
+  const activateBtn = byId('flash-activate');
+  const infoEl = byId('manifest-info');
+  const fwEl = byId('fw-version');
+
+  if (flashBtn) flashBtn.setAttribute('manifest', ed.manifest);
+  if (activateBtn) {
+    activateBtn.textContent = ed.id === 'unstable'
+      ? `Install Unstable (${ed.commit || ed.version})`
+      : `Install Stable v${ed.version}`;
+  }
+  if (fwEl) {
+    const stable = catalogue.editions.find((x) => x.id === 'stable') || ed;
+    fwEl.textContent = `Stable v${stable.version}`;
+  }
+
+  try {
+    const m = await fetchJsonNoCache(ed.manifest);
+    const parts = m.builds?.[0]?.parts?.length || 0;
+    const chip = m.builds?.[0]?.chipFamily || 'ESP32-P4';
+    const pub = formatDate(ed.publishedAt || ed.commitDate);
+    infoEl.textContent = `${chip} · ${parts} flash segments (NVS preserved)${pub ? ` · ${pub}` : ''}`;
+  } catch (err) {
+    infoEl.textContent = `ESP32-P4 · 4 flash segments (NVS preserved)`;
+  }
+
+  renderChannelCards();
+  await updateSelectedChangelog(ed);
+}
+
+function renderReleaseHistory(items, sourceNote = '') {
+  const host = byId('release-list');
+  if (!host) return;
+  host.textContent = '';
+
+  if (sourceNote) {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = sourceNote;
+    host.append(note);
+  }
+
+  if (!items.length) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = 'No releases published yet.';
+    host.append(empty);
+    return;
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const rel = items[i];
+    const card = document.createElement('article');
+    card.className = 'release-item';
+
+    const head = document.createElement('div');
+    head.className = 'release-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'release-title-wrap';
+
+    const title = document.createElement('span');
+    title.className = 'release-title';
+    title.textContent = rel.title || rel.tag;
+    titleWrap.append(title);
+
+    if (i === 0 && !rel.prerelease) {
+      const b = document.createElement('span');
+      b.className = 'channel-badge channel-badge-stable';
+      b.textContent = 'Latest Stable';
+      titleWrap.append(b);
+    } else if (rel.prerelease) {
+      const b = document.createElement('span');
+      b.className = 'channel-badge channel-badge-unstable';
+      b.textContent = 'Pre-release';
+      titleWrap.append(b);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'release-meta';
+    const dStr = formatDate(rel.publishedAt);
+    if (rel.url) {
+      const a = document.createElement('a');
+      a.href = rel.url;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.textContent = dStr ? `${dStr} · View on GitHub` : 'View on GitHub';
+      meta.append(a);
+    } else if (dStr) {
+      meta.textContent = dStr;
+    }
+
+    head.append(titleWrap, meta);
+
+    const body = document.createElement('div');
+    body.className = 'md-body';
+    renderMarkdown(body, rel.body || 'No changelog provided.');
+
+    card.append(head, body);
+    host.append(card);
+  }
+}
+
+async function loadReleaseHistory() {
+  const repo = catalogue.repository || DEFAULT_REPO;
+  const [owner, name] = repo.split('/');
+  const pill = byId('releases-pill');
+  if (pill) pill.href = `https://github.com/${repo}/releases`;
+
+  try {
+    const api = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/releases?per_page=10`;
+    const apiReleases = await fetchJsonNoCache(api, { Accept: 'application/vnd.github+json' });
+    const items = apiReleases
+      .filter((r) => !r.draft)
+      .map((r) => {
+        const body = (r.body || '').trim();
+        if (r.tag_name && body) releaseBodyByTag.set(r.tag_name, body);
+        return {
+          tag: r.tag_name,
+          title: r.name || `yoto-touch ${r.tag_name}`,
+          publishedAt: r.published_at,
+          prerelease: Boolean(r.prerelease),
+          url: r.html_url,
+          body: body || 'No changelog provided for this release.',
+        };
+      });
+
+    if (items.length > 0) {
+      if (pill) pill.textContent = `Releases (${items[0].tag} latest)`;
+      renderReleaseHistory(items);
+      const selected = catalogue.editions.find((e) => e.id === selectedEditionId);
+      if (selected && selected.id === 'stable') {
+        await updateSelectedChangelog(selected);
+      }
+      return;
+    }
+  } catch (_) {
+    // Fall back to bundled release notes if GitHub API is offline or rate-limited.
+  }
+
+  try {
+    const index = await fetchJsonNoCache('release-notes/index.json');
+    const items = await Promise.all(
+      index.map(async (entry) => {
+        let body = '';
+        try { body = (await fetchTextNoCache(entry.path)).trim(); } catch (_) {}
+        if (entry.tag && body) releaseBodyByTag.set(entry.tag, body);
+        return {
+          tag: entry.tag,
+          title: `yoto-touch ${entry.tag}`,
+          publishedAt: '',
+          prerelease: false,
+          url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(entry.tag)}`,
+          body: body || 'See GitHub Releases for details.',
+        };
+      }),
+    );
+    renderReleaseHistory(items, 'Showing bundled changelogs (GitHub Releases API unavailable).');
+  } catch (err) {
+    renderReleaseHistory([], `Could not load release history (${err.message}).`);
+  }
+}
+
+async function initFirmwareCatalogue() {
   const verEl = byId('fw-version');
   const infoEl = byId('manifest-info');
   try {
-    const manifestAttr = byId('flash-button').getAttribute('manifest') || 'manifest.json';
-    const resp = await fetch(manifestAttr, { cache: 'no-cache' });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const manifest = await resp.json();
-    const version = manifest.version || 'dev';
-    const parts = manifest.builds?.[0]?.parts?.length || 0;
-    const chip = manifest.builds?.[0]?.chipFamily || 'ESP32-P4';
-    verEl.textContent = `Firmware v${version}`;
-    infoEl.textContent = `${chip} · ${parts} flash segments (NVS preserved)`;
-  } catch (err) {
-    verEl.textContent = 'Firmware: build pending';
-    infoEl.textContent = `Could not load manifest (${err.message})`;
+    catalogue = await fetchJsonNoCache('editions.json');
+  } catch (_) {
+    try {
+      const manifestAttr = byId('flash-button').getAttribute('manifest') || 'manifest.json';
+      const manifest = await fetchJsonNoCache(manifestAttr);
+      const v = manifest.version || 'dev';
+      catalogue = {
+        repository: DEFAULT_REPO,
+        editions: [{
+          id: 'stable',
+          name: 'Stable',
+          badge: 'Current',
+          version: v,
+          tag: `v${v}`,
+          released: false,
+          manifest: manifestAttr,
+          releaseUrl: `https://github.com/${DEFAULT_REPO}/releases`,
+          notesPath: `release-notes/v${v}.md`,
+          description: 'Current firmware build hosted on GitHub Pages.',
+        }],
+      };
+    } catch (err) {
+      if (verEl) verEl.textContent = 'Firmware: build pending';
+      if (infoEl) infoEl.textContent = `Could not load manifest (${err.message})`;
+      return;
+    }
   }
+
+  await selectEdition('stable');
+  await loadReleaseHistory();
 }
 
 function checkWebSerialSupport() {
@@ -293,4 +663,4 @@ if ('serial' in navigator) {
 
 setControlsEnabled(false);
 checkWebSerialSupport();
-initManifestInfo();
+initFirmwareCatalogue();
