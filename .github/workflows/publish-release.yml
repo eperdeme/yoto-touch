@@ -7,8 +7,7 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
+  actions: write
 
 jobs:
   host-tests:
@@ -104,8 +103,7 @@ jobs:
             web/manifest.json \
             "yoto-touch-${GITHUB_REF_NAME}-esp32p4.zip"
 
-  deploy-pages:
-    name: Redeploy Web Installer with New Stable Release
-    needs: release
-    uses: ./.github/workflows/pages.yml
-    permissions: inherit
+      - name: Trigger Web Installer redeploy on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --ref main
