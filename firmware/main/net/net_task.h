@@ -12,7 +12,7 @@ void net_task_start();
 uint32_t net_task_stack_hwm();
 
 // Non-blocking enqueue helpers (called from LVGL UI thread on Core 1)
-void net_play_card(const std::string &cardId);
+void net_play_card(const std::string &cardId, const std::string &chapterKey = "");
 void net_pause();
 void net_resume();
 void net_stop();
@@ -35,4 +35,11 @@ bool net_pop_detail(std::string &outCardId, YotoCardDetail &outDetail);
 bool net_pop_detail_cover(std::string &outCardId, uint8_t *&outRgb565, bool &outOk);
 bool net_pop_devices(bool &outOk, std::vector<YotoDevice> &outDevices);
 bool net_pop_device_state(bool &outOk, YotoDeviceState &outState);
+struct NetToast {
+    bool isError = false;
+    bool refreshDeviceState = false;
+    std::string message;
+};
+
 bool net_pop_cache_fill(int &outIndex, bool &outSaved);
+bool net_pop_toast(NetToast &outToast);

@@ -45,7 +45,7 @@ struct AppState {
 
     std::string currentAuthor;
     std::string currentSeries;
-    std::string currentSort = "title";  // title | title_desc | author
+    std::string currentSort = "title";  // title | title_desc | author | series
     std::string currentSource;          // "" | recent | new | creative | purchased | podcasts
     int currentPage = 0;
     int restorePage = 0;
@@ -85,6 +85,14 @@ void app_state_apply_view(int targetPage);
 
 bool app_state_is_creative(const CardMeta &c);
 bool app_state_is_podcast(const CardMeta &c);
+
+// Pure sorting & grouping helpers
+std::string app_state_sort_key(const std::string &text);
+bool app_state_natural_less(const std::string &a, const std::string &b);
+char app_state_jump_letter(const std::string &text);
+int  app_state_series_count(const std::string &series);
+std::vector<const CardMeta *> app_state_cards_in_series(const std::string &series);
+std::vector<const CardMeta *> app_state_cards_by_author(const std::string &author);
 
 std::vector<AuthorInfo>   app_state_build_authors();
 std::vector<SeriesDetail> app_state_build_series(bool expand);

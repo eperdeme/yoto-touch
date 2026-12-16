@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -86,20 +88,28 @@ HttpResponse httpGet(const std::string &url, const HttpHeaders &headers,
     sink.out = &res.body;
     sink.maxBody = maxBody;
 
-    esp_http_client_handle_t client = makeClient(url, timeoutMs, &sink);
-    if (!client) return res;
-    applyHeaders(client, headers);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        res.body.clear();
+        res.status = -1;
+        sink.overflow = false;
 
-    esp_err_t err = esp_http_client_perform(client);
-    if (err == ESP_OK) {
-        res.status = esp_http_client_get_status_code(client);
-    } else {
+        esp_http_client_handle_t client = makeClient(url, timeoutMs, &sink);
+        if (!client) return res;
+        applyHeaders(client, headers);
+
+        esp_err_t err = esp_http_client_perform(client);
+        if (err == ESP_OK) {
+            res.status = esp_http_client_get_status_code(client);
+            esp_http_client_cleanup(client);
+            return res;
+        }
         ESP_LOGW(TAG, "GET %s failed: %s%s", url.c_str(), esp_err_to_name(err),
                  sink.overflow ? " (body too large)" : "");
-        res.status = -1;
+        esp_http_client_cleanup(client);
         res.body.clear();
+        if (sink.overflow || attempt == 1) break;
+        vTaskDelay(pdMS_TO_TICKS(250));
     }
-    esp_http_client_cleanup(client);
     return res;
 }
 

@@ -69,8 +69,8 @@ static void setupEmuData(bool authenticated) {
             }
             sdcache::saveManifest("emu-v9", metas);
 
-            // Warm page-0 covers onto SD so UI displays real decoded PNGs immediately.
-            for (size_t i = 0; i < std::min<size_t>(PAGE_SIZE, cards.size()); i++) {
+            // Warm covers onto SD so UI and Browse grids display decoded PNGs cleanly.
+            for (size_t i = 0; i < cards.size(); i++) {
                 uint8_t *rgb = nullptr;
                 if (yotoDownloadCover(cards[i].coverUrl, &rgb, THUMB_SIZE)) {
                     sdcache::saveCover(cards[i].cardId, rgb, THUMB_BYTES);
@@ -122,27 +122,27 @@ int main(int argc, char **argv) {
         waitForNetSync(250);
 
         if (shot == "grid") {
-            host_touch_tap(58, 34);  // Home (All cards)
+            host_touch_tap(56, 34);  // Home (All cards)
             waitForNetSync(200);
         } else if (shot == "detail") {
-            host_touch_tap(58, 34);
+            host_touch_tap(56, 34);
             waitForNetSync(150);
-            host_touch_tap(98, 182);  // Tap first card tile
-            waitForNetSync(350);      // Allow 320px cover + detail metadata to load
+            host_touch_tap(294, 182);  // Tap a series card (e.g. Harry Potter #1)
+            waitForNetSync(350);       // Allow 320px cover + detail metadata/chapters to load
         } else if (shot == "player") {
             host_touch_tap(750, 562); // Tap Now Playing pill
             waitForNetSync(250);
         } else if (shot == "browse_series") {
-            host_touch_tap(733, 34);  // Tap Browse button
+            host_touch_tap(696, 34);  // Tap Browse button
             host_step_ms(120);
         } else if (shot == "browse_authors") {
-            host_touch_tap(733, 34);
+            host_touch_tap(696, 34);
             host_step_ms(80);
             host_touch_tap(464, 34);  // Tap Authors tab
             host_step_ms(120);
         } else if (shot == "dev") {
             for (int i = 0; i < 5; i++) {
-                host_touch_tap(920, 34);
+                host_touch_tap(976, 34);
             }
             host_step_ms(120);
         } else {

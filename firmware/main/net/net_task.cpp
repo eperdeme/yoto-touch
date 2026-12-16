@@ -25,7 +25,8 @@
 static const char *TAG = "net_task";
 
 enum NetCmd : uint8_t {
-    NET_PLAY = 0,
+    NET_WAKE = 0,
+    NET_PLAY,
     NET_PAUSE,
     NET_RESUME,
     NET_STOP,
@@ -33,10 +34,8 @@ enum NetCmd : uint8_t {
     NET_FETCH_DEVICES,
     NET_FETCH_DEVICE_STATE,
     NET_FETCH_MANIFEST,
-    NET_FETCH_PAGE,
     NET_FETCH_DETAIL,
     NET_FETCH_DETAIL_COVER,
-    NET_FILL_COVER,
     NET_SIGN_OUT,
 };
 
@@ -44,11 +43,16 @@ struct NetRequest {
     NetCmd cmd;
     int intArg;
     char strArg[128];
+    char strArg2[64];
 };
 
-static QueueHandle_t s_queue = nullptr;
+static QueueHandle_t s_ctrlQueue = nullptr;
 static TaskHandle_t  s_taskHandle = nullptr;
 static SemaphoreHandle_t s_mboxMtx = nullptr;
+
+// Coalescing single-slot background targets (never block or overflow s_ctrlQueue)
+static std::atomic<int> s_wantedPage{-1};
+static std::atomic<int> s_wantedFillIdx{-1};
 
 // Mailboxes protected by s_mboxMtx
 static bool s_statusDirty = false;
@@ -86,12 +90,38 @@ static bool s_cacheFillReady = false;
 static int  s_cacheFillIndex = -1;
 static bool s_cacheFillSaved = false;
 
+static bool s_toastReady = false;
+static NetToast s_toast;
+
 static void postStatus(const char *msg) {
     if (!s_mboxMtx) return;
     xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
     s_statusText = msg ? msg : "";
     s_statusDirty = true;
     xSemaphoreGive(s_mboxMtx);
+}
+
+static void postToast(bool isError, const std::string &msg, bool refreshDeviceState = false) {
+    if (!s_mboxMtx) return;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_toast.isError = isError;
+    s_toast.message = msg;
+    s_toast.refreshDeviceState = refreshDeviceState;
+    s_toastReady = true;
+    xSemaphoreGive(s_mboxMtx);
+}
+
+static void postCmdFailureToast(const char *actionLabel) {
+    if (!board_wifi_connected()) {
+        postToast(true, "Offline - check WiFi", true);
+        return;
+    }
+    std::string dev = yotoGetDeviceName();
+    if (!dev.empty()) {
+        postToast(true, std::string(actionLabel) + " failed - check " + dev, true);
+    } else {
+        postToast(true, std::string(actionLabel) + " failed - check player", true);
+    }
 }
 
 static void setAuthPrompt(bool active, const std::string &code = "", const std::string &uri = "") {
@@ -106,7 +136,7 @@ static void setAuthPrompt(bool active, const std::string &code = "", const std::
 static bool runDeviceFlow() {
     DeviceCodeResult dc = yotoStartDeviceFlow();
     if (!dc.ok) {
-        postStatus("Pairing failed — retrying...");
+        postStatus("Pairing failed - retrying...");
         return false;
     }
 
@@ -203,7 +233,14 @@ static void fetchPageCovers(int page) {
     }
     app_state_unlock();
 
+    bool preempted = false;
     for (int i = 0; i < count; i++) {
+        // Yield immediately if an interactive control command or newer page request arrived.
+        if (uxQueueMessagesWaiting(s_ctrlQueue) > 0 || s_wantedPage.load() != page) {
+            preempted = true;
+            break;
+        }
+
         const std::string &id = jobs[i].id;
         if (id.empty() || cover_cache_has(id) || cover_cache_is_no_cover(id)) {
             continue;
@@ -238,6 +275,11 @@ static void fetchPageCovers(int page) {
         vTaskDelay(1);
     }
 
+    if (preempted) return;
+
+    int expected = page;
+    s_wantedPage.compare_exchange_strong(expected, -1);
+
     xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
     s_pageNum = page;
     s_pageReady = true;
@@ -266,20 +308,32 @@ static bool fillOneCover(int index) {
 
 static void handleCommand(const NetRequest &req) {
     switch (req.cmd) {
+    case NET_WAKE:
+        break;
     case NET_PLAY:
-        if (board_wifi_connected()) yotoPlayCard(req.strArg);
+        if (!board_wifi_connected() || !yotoPlayCard(req.strArg, req.strArg2)) {
+            postCmdFailureToast("Play");
+        }
         break;
     case NET_PAUSE:
-        if (board_wifi_connected()) yotoPause();
+        if (!board_wifi_connected() || !yotoPause()) {
+            postCmdFailureToast("Pause");
+        }
         break;
     case NET_RESUME:
-        if (board_wifi_connected()) yotoResume();
+        if (!board_wifi_connected() || !yotoResume()) {
+            postCmdFailureToast("Resume");
+        }
         break;
     case NET_STOP:
-        if (board_wifi_connected()) yotoStop();
+        if (!board_wifi_connected() || !yotoStop()) {
+            postCmdFailureToast("Stop");
+        }
         break;
     case NET_VOLUME:
-        if (board_wifi_connected()) yotoSetVolume(req.intArg);
+        if (!board_wifi_connected() || !yotoSetVolume(req.intArg)) {
+            postCmdFailureToast("Volume");
+        }
         break;
     case NET_FETCH_DEVICES:
         if (board_wifi_connected()) syncDevicesAndState();
@@ -300,10 +354,8 @@ static void handleCommand(const NetRequest &req) {
             syncLibraryNow();
         } else {
             postStatus("Offline cache");
+            postToast(true, "Offline - showing cached cards");
         }
-        break;
-    case NET_FETCH_PAGE:
-        fetchPageCovers(req.intArg);
         break;
     case NET_FETCH_DETAIL: {
         YotoCardDetail detail;
@@ -356,15 +408,6 @@ static void handleCommand(const NetRequest &req) {
         if (!ok && pixels) heap_caps_free(pixels);
         break;
     }
-    case NET_FILL_COVER: {
-        bool saved = fillOneCover(req.intArg);
-        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
-        s_cacheFillIndex = req.intArg;
-        s_cacheFillSaved = saved;
-        s_cacheFillReady = true;
-        xSemaphoreGive(s_mboxMtx);
-        break;
-    }
     case NET_SIGN_OUT:
         httpCloseKeepAlive();
         yotoClearTokens();
@@ -411,27 +454,64 @@ static void netTask(void *) {
 
     NetRequest req;
     for (;;) {
-        if (!syncedOnBoot && board_wifi_connected()) {
+        if ((!syncedOnBoot || yotoAuthRevoked()) && board_wifi_connected()) {
             performInitialOnlineSync();
+            continue;
         }
-        if (xQueueReceive(s_queue, &req, pdMS_TO_TICKS(500)) == pdTRUE) {
+
+        // 1. Drain high-priority interactive/metadata queue before bulk cover work.
+        if (xQueueReceive(s_ctrlQueue, &req, 0) == pdTRUE) {
+            handleCommand(req);
+            continue;
+        }
+
+        // 2. Process latest coalesced page cover fetch (preemptible per cover).
+        int page = s_wantedPage.load();
+        if (page >= 0) {
+            fetchPageCovers(page);
+            continue;
+        }
+
+        // 3. Process single background SD cache fill item.
+        int fillIdx = s_wantedFillIdx.exchange(-1);
+        if (fillIdx >= 0) {
+            bool saved = fillOneCover(fillIdx);
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_cacheFillIndex = fillIdx;
+            s_cacheFillSaved = saved;
+            s_cacheFillReady = true;
+            xSemaphoreGive(s_mboxMtx);
+            continue;
+        }
+
+        if (xQueueReceive(s_ctrlQueue, &req, pdMS_TO_TICKS(500)) == pdTRUE) {
             handleCommand(req);
         }
     }
 }
 
-static void sendReq(NetCmd cmd, int intArg = 0, const char *strArg = nullptr) {
-    if (!s_queue) return;
+static void sendReq(NetCmd cmd, int intArg = 0, const char *strArg = nullptr,
+                    const char *strArg2 = nullptr) {
+    if (!s_ctrlQueue) return;
     NetRequest r = {};
     r.cmd = cmd;
     r.intArg = intArg;
     if (strArg) strlcpy(r.strArg, strArg, sizeof(r.strArg));
-    xQueueSend(s_queue, &r, 0);
+    if (strArg2) strlcpy(r.strArg2, strArg2, sizeof(r.strArg2));
+    xQueueSend(s_ctrlQueue, &r, 0);
+}
+
+static void wakeWorker() {
+    if (s_ctrlQueue && uxQueueMessagesWaiting(s_ctrlQueue) == 0) {
+        sendReq(NET_WAKE);
+    }
 }
 
 void net_task_start() {
     if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
-    if (!s_queue) s_queue = xQueueCreate(16, sizeof(NetRequest));
+    if (!s_ctrlQueue) s_ctrlQueue = xQueueCreate(16, sizeof(NetRequest));
+    s_wantedPage.store(-1);
+    s_wantedFillIdx.store(-1);
     xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 5, &s_taskHandle, 0);
 }
 
@@ -439,7 +519,9 @@ uint32_t net_task_stack_hwm() {
     return s_taskHandle ? (uint32_t)uxTaskGetStackHighWaterMark(s_taskHandle) : 0;
 }
 
-void net_play_card(const std::string &cardId)         { sendReq(NET_PLAY, 0, cardId.c_str()); }
+void net_play_card(const std::string &cardId, const std::string &chapterKey) {
+    sendReq(NET_PLAY, 0, cardId.c_str(), chapterKey.empty() ? nullptr : chapterKey.c_str());
+}
 void net_pause()                                       { sendReq(NET_PAUSE); }
 void net_resume()                                      { sendReq(NET_RESUME); }
 void net_stop()                                        { sendReq(NET_STOP); }
@@ -447,10 +529,16 @@ void net_set_volume(int vol)                           { sendReq(NET_VOLUME, vol
 void net_fetch_devices()                               { sendReq(NET_FETCH_DEVICES); }
 void net_fetch_device_state()                          { sendReq(NET_FETCH_DEVICE_STATE); }
 void net_fetch_manifest()                              { sendReq(NET_FETCH_MANIFEST); }
-void net_fetch_page(int page)                          { sendReq(NET_FETCH_PAGE, page); }
+void net_fetch_page(int page) {
+    s_wantedPage.store(page);
+    wakeWorker();
+}
 void net_fetch_detail(const std::string &cardId)       { sendReq(NET_FETCH_DETAIL, 0, cardId.c_str()); }
 void net_fetch_detail_cover(const std::string &cardId) { sendReq(NET_FETCH_DETAIL_COVER, 0, cardId.c_str()); }
-void net_fill_cover(int libraryIndex)                  { sendReq(NET_FILL_COVER, libraryIndex); }
+void net_fill_cover(int libraryIndex) {
+    s_wantedFillIdx.store(libraryIndex);
+    wakeWorker();
+}
 void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
 
 bool net_pop_status(std::string &outStatus) {
@@ -567,6 +655,19 @@ bool net_pop_cache_fill(int &outIndex, bool &outSaved) {
         outIndex = s_cacheFillIndex;
         outSaved = s_cacheFillSaved;
         s_cacheFillReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_toast(NetToast &outToast) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_toastReady;
+    if (ready) {
+        outToast = std::move(s_toast);
+        s_toast.message.clear();
+        s_toastReady = false;
     }
     xSemaphoreGive(s_mboxMtx);
     return ready;

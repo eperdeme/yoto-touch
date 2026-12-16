@@ -22,8 +22,10 @@ void ui_grid_on_page_covers_ready(int page);
 bool ui_grid_is_loading();
 bool ui_grid_has_pending_page();
 
-// Play helper (ui.cpp)
-void ui_play_card_now(const std::string &cardId);
+// Play & toast helpers (ui.cpp)
+void ui_play_card_now(const std::string &cardId, const std::string &chapterKey = "");
+void ui_note_local_playback_action();
+void ui_show_toast(const std::string &msg, bool isError = false);
 
 // Overlays & splash (ui.cpp)
 void ui_show_auth_overlay(const std::string &userCode, const std::string &uri);

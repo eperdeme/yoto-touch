@@ -88,15 +88,20 @@ static bool test_navigation_filters_and_az_rail() {
     TEST_ASSERT_EQ(app_state_max_page(), 3);  // 22 cards / 10 per page = 3 pages
 
     // Next > button -> page 1; Next > again -> page 2; < Prev -> page 1
-    host_touch_tap(218, 562);
+    host_touch_tap(198, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
-    host_touch_tap(218, 562);
+    host_touch_tap(198, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 2);
 
-    host_touch_tap(80, 562);
+    // At last page, Next > does not wrap around.
+    host_touch_tap(198, 562);
+    pumpWithNet(120);
+    TEST_ASSERT_EQ(g_app.currentPage, 2);
+
+    host_touch_tap(74, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
@@ -109,21 +114,41 @@ static bool test_navigation_filters_and_az_rail() {
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
+    // Home button on page 1 -> resets back to page 0 cleanly
+    host_touch_tap(56, 34);
+    pumpWithNet(150);
+    TEST_ASSERT_EQ(g_app.currentPage, 0);
+
+    // Sort cycle button (A-Z -> Z-A -> Author -> Series -> A-Z)
+    TEST_ASSERT_STR_EQ(g_app.currentSort, "title");
+    host_touch_tap(324, 562);
+    pumpWithNet(120);
+    TEST_ASSERT_STR_EQ(g_app.currentSort, "title_desc");
+    host_touch_tap(324, 562);
+    pumpWithNet(120);
+    TEST_ASSERT_STR_EQ(g_app.currentSort, "author");
+    host_touch_tap(324, 562);
+    pumpWithNet(120);
+    TEST_ASSERT_STR_EQ(g_app.currentSort, "series");
+    host_touch_tap(324, 562);
+    pumpWithNet(120);
+    TEST_ASSERT_STR_EQ(g_app.currentSort, "title");
+
     // Podcasts filter button -> 3 podcast cards
-    host_touch_tap(610, 34);
+    host_touch_tap(583, 34);
     pumpWithNet(150);
     TEST_ASSERT_STR_EQ(g_app.currentSource, "podcasts");
     TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 3u);
 
     // Home button -> all 22 cards, page 0
-    host_touch_tap(58, 34);
+    host_touch_tap(56, 34);
     pumpWithNet(200);
     TEST_ASSERT_STR_EQ(g_app.currentSource, "");
     TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 22u);
     TEST_ASSERT_EQ(g_app.currentPage, 0);
 
     // A-Z rail tap near bottom ('Z') -> jumps to page 2 (Zog)
-    host_touch_tap(1002, 512);
+    host_touch_tap(1002, 508);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 2);
 
@@ -170,6 +195,40 @@ static bool test_detail_view_play_and_now_playing() {
         if (!sawStart) pumpWithNet(30);
     }
     TEST_ASSERT(sawStart);
+
+    // Re-open tile 0, switch to Chapters tab, tap Chapter 1 -> sends chapterKey
+    host_touch_tap(98, 182);
+    pumpWithNet(300);
+    TEST_ASSERT(ui_detail_is_open_for(expectedId));
+    host_touch_tap(642, 238);  // Chapters tab
+    host_step_ms(80);
+    host_http_clear_calls();
+    host_touch_tap(580, 298);  // First chapter row
+    pumpWithNet(200);
+    TEST_ASSERT(!ui_detail_is_open_for(expectedId));
+    bool sawChapterStart = false;
+    for (int tries = 0; tries < 60 && !sawChapterStart; tries++) {
+        for (const auto &c : host_http_calls()) {
+            if (c.url.find("/command/card/start") != std::string::npos &&
+                c.body.find("\"chapterKey\":\"01\"") != std::string::npos) {
+                sawChapterStart = true;
+                break;
+            }
+        }
+        if (!sawChapterStart) pumpWithNet(30);
+    }
+    TEST_ASSERT(sawChapterStart);
+
+    // Series Prev/Next inside Detail: tile 1 ("Bedtime Stories by Mum", Family Bedtime #1) -> Book #2
+    host_touch_tap(294, 182);
+    pumpWithNet(300);
+    TEST_ASSERT(ui_detail_is_open_for("card-09"));  // Bedtime Stories by Mum (#1)
+    host_touch_tap(307, 520);  // Next Book (#2 Grandpa's Folk Songs = card-19)
+    pumpWithNet(300);
+    TEST_ASSERT(ui_detail_is_open_for("card-19"));
+    host_touch_swipe(200, 300, 700, 300);  // Swipe right dismisses Detail
+    host_step_ms(120);
+    TEST_ASSERT(!ui_detail_is_open_for("card-19"));
     return true;
 }
 
@@ -192,8 +251,15 @@ static bool test_player_browse_and_dev_modals() {
     pumpWithNet(150);
     TEST_ASSERT(g_app.nowPlayingId.empty());
 
-    // Open Browse modal, switch to Authors tab, Close
-    host_touch_tap(733, 34);
+    // Verify tapping outside Player Controls scrim dismisses it safely without opening underlying grid tiles.
+    host_touch_tap(750, 562);
+    host_step_ms(120);
+    host_touch_tap(40, 300);  // Outside centered 680x400 modal
+    host_step_ms(120);
+    TEST_ASSERT(!ui_detail_is_open_for(app_state_visible_card(0)->id));
+
+    // Open 2-pane Browse modal, switch to Authors tab, Close
+    host_touch_tap(696, 34);
     host_step_ms(100);
     host_touch_tap(464, 34);  // Authors tab
     host_step_ms(100);
@@ -202,7 +268,7 @@ static bool test_player_browse_and_dev_modals() {
 
     // Open Developer modal via 5 rapid taps on top-right status zone, then Close
     for (int i = 0; i < 5; i++) {
-        host_touch_tap(920, 34);
+        host_touch_tap(976, 34);
     }
     host_step_ms(100);
     // Close button in devModal (860x520 centered at (82,40), pad 24 -> button at x=106..386, y=482..530)

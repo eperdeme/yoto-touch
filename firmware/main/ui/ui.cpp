@@ -32,8 +32,13 @@ static std::string s_authShownCode;
 static bool s_screenDimmed = false;
 static uint32_t s_lastPrefetchMs = 0;
 static uint32_t s_lastCacheFillMs = 0;
+static uint32_t s_lastDevPollMs = 0;
+static uint64_t s_lastLocalActionMs = 0;
 static bool s_cacheFillInFlight = false;
 static int s_cacheFillIndex = 0;
+
+static lv_obj_t *s_toastBox = nullptr;
+static lv_timer_t *s_toastTimer = nullptr;
 
 static uint64_t nowMs() {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
@@ -177,14 +182,77 @@ static void buildBootSplash(lv_obj_t *scr) {
     lv_obj_align(s_bootSplashLabel, LV_ALIGN_CENTER, 0, 68);
 }
 
-void ui_play_card_now(const std::string &cardId) {
+static void dismissToast() {
+    if (s_toastTimer) {
+        lv_timer_delete(s_toastTimer);
+        s_toastTimer = nullptr;
+    }
+    if (s_toastBox) {
+        lv_obj_delete_async(s_toastBox);
+        s_toastBox = nullptr;
+    }
+}
+
+void ui_show_toast(const std::string &msg, bool isError) {
+    if (msg.empty()) return;
+    dismissToast();
+
+    s_toastBox = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_toastBox, LV_SIZE_CONTENT, 46);
+    lv_obj_set_style_max_width(s_toastBox, 720, 0);
+    lv_obj_align(s_toastBox, LV_ALIGN_BOTTOM_MID, 0, -86);
+    lv_obj_set_style_bg_color(s_toastBox, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_opa(s_toastBox, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(s_toastBox, 2, 0);
+    lv_obj_set_style_border_color(
+        s_toastBox, lv_color_hex(isError ? theme::kAccentRed : theme::kAccentGreen), 0);
+    lv_obj_set_style_radius(s_toastBox, 23, 0);
+    lv_obj_set_style_pad_hor(s_toastBox, 22, 0);
+    lv_obj_set_style_pad_ver(s_toastBox, 8, 0);
+    lv_obj_set_scrollable(s_toastBox, false);
+    lv_obj_set_clickable(s_toastBox, false);
+
+    lv_obj_t *lbl = lv_label_create(s_toastBox);
+    lv_label_set_text(lbl, msg.c_str());
+    lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_max_width(lbl, 676, 0);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(
+        lbl, lv_color_hex(isError ? theme::kAccentRed : theme::kTextPrimary), 0);
+    lv_obj_center(lbl);
+
+    s_toastTimer = lv_timer_create([](lv_timer_t *t) {
+        s_toastTimer = nullptr;
+        lv_timer_delete(t);
+        if (s_toastBox) {
+            lv_obj_delete_async(s_toastBox);
+            s_toastBox = nullptr;
+        }
+    }, 2600, nullptr);
+    lv_timer_set_repeat_count(s_toastTimer, 1);
+}
+
+void ui_note_local_playback_action() {
+    s_lastLocalActionMs = nowMs();
+}
+
+void ui_play_card_now(const std::string &cardId, const std::string &chapterKey) {
     if (cardId.empty()) return;
+    ui_note_local_playback_action();
     app_state_remember_played(cardId);
     g_app.nowPlayingId = cardId;
     g_app.nowPlayingTitle = app_state_title_for_id(cardId);
     g_app.isPlaying = true;
     ui_grid_update_now_playing();
-    net_play_card(cardId);
+    net_play_card(cardId, chapterKey);
+
+    std::string dev = yotoGetDeviceName();
+    std::string title = g_app.nowPlayingTitle.empty() ? "Card" : g_app.nowPlayingTitle;
+    if (!dev.empty()) {
+        ui_show_toast("Playing " + title + " on " + dev, false);
+    } else {
+        ui_show_toast("Playing " + title, false);
+    }
 }
 
 static void blFadeExec(void *, int32_t v) {
@@ -268,11 +336,19 @@ static void uiPollTimerCb(lv_timer_t *) {
         ui_hide_auth_overlay();
     }
 
-    // 2. Status updates
+    // 2. Status & command error/toast updates
     std::string status;
     if (net_pop_status(status)) {
         ui_set_boot_splash_text(status.c_str());
         ui_grid_set_status(status.c_str());
+    }
+
+    NetToast toast;
+    if (net_pop_toast(toast)) {
+        ui_show_toast(toast.message, toast.isError);
+        if (toast.refreshDeviceState && board_wifi_connected()) {
+            net_fetch_device_state();
+        }
     }
 
     // 3. Library manifest sync result
@@ -326,18 +402,28 @@ static void uiPollTimerCb(lv_timer_t *) {
     if (net_pop_device_state(stOk, devState) && stOk) {
         if (devState.maxKnown) g_app.maxVolumeLimit = devState.maxVolumeLimit;
         g_app.maxVolumeKnown = devState.maxKnown;
-        if (devState.currentVolume >= 0) {
-            g_app.volume = std::max(0, std::min(g_app.maxVolumeLimit, devState.currentVolume));
-        }
         g_app.batteryLevel = devState.batteryLevel;
         g_app.deviceOnline = devState.online;
-        if (!devState.activeCardId.empty()) {
-            g_app.nowPlayingId = devState.activeCardId;
-            g_app.nowPlayingTitle = app_state_title_for_id(devState.activeCardId);
-        }
-        if (devState.playbackStatus == "playing") g_app.isPlaying = true;
-        else if (devState.playbackStatus == "paused" || devState.playbackStatus == "stopped") {
-            g_app.isPlaying = false;
+
+        // Avoid letting an in-flight pre-tap GET /status overwrite a just-issued local Play/Pause/Stop/Volume.
+        bool recentLocal = (s_lastLocalActionMs > 0) && (nowMs() - s_lastLocalActionMs < 4000ULL);
+        if (!recentLocal) {
+            if (devState.currentVolume >= 0) {
+                g_app.volume = std::max(0, std::min(g_app.maxVolumeLimit, devState.currentVolume));
+            }
+            if (!devState.activeCardId.empty()) {
+                g_app.nowPlayingId = devState.activeCardId;
+                g_app.nowPlayingTitle = app_state_title_for_id(devState.activeCardId);
+            }
+            if (devState.playbackStatus == "playing") {
+                g_app.isPlaying = true;
+            } else if (devState.playbackStatus == "paused") {
+                g_app.isPlaying = false;
+            } else if (devState.playbackStatus == "stopped") {
+                g_app.isPlaying = false;
+                g_app.nowPlayingId.clear();
+                g_app.nowPlayingTitle.clear();
+            }
         }
         ui_modals_on_device_state(devState);
         ui_grid_update_now_playing();
@@ -354,7 +440,7 @@ static void uiPollTimerCb(lv_timer_t *) {
         }
     }
 
-    // 8. Background page prefetch (current ± 1 page)
+    // 8. Background page prefetch (current +- 1 page)
     uint32_t now = (uint32_t)nowMs();
     if (!g_app.libraryCards.empty() && !ui_grid_is_loading() && !ui_grid_has_pending_page() &&
         (now - s_lastPrefetchMs > 250)) {
@@ -363,6 +449,13 @@ static void uiPollTimerCb(lv_timer_t *) {
         if (p >= 0) {
             net_fetch_page(p);
         }
+    }
+
+    // 8b. Periodic live player-state poll (every 25s while awake)
+    if (!g_app.libraryCards.empty() && !board_screen_is_off() && !s_screenDimmed &&
+        board_wifi_connected() && !s_authOverlay && (now - s_lastDevPollMs > 25000)) {
+        s_lastDevPollMs = now;
+        net_fetch_device_state();
     }
 
     // 9. Gentle background SD cover cache warm-up for offline browsing

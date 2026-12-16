@@ -12,6 +12,8 @@
 // ---------- Auth ----------
 // Returns true if we have a refresh token in NVS.
 bool yotoAuthReady();
+// Returns true if refresh failed due to explicit OAuth revocation (invalid_grant).
+bool yotoAuthRevoked();
 
 struct DeviceCodeResult {
     std::string userCode;
@@ -78,6 +80,12 @@ using YotoCardList = PsramVector<YotoCard>;
 bool yotoFetchLibrary(YotoCardList &out);
 
 // ---------- Card detail ----------
+struct YotoChapter {
+    std::string key;
+    std::string title;
+    int duration = 0;
+};
+
 struct YotoCardDetail {
     std::string description;
     int chapterCount = 0;
@@ -89,11 +97,12 @@ struct YotoCardDetail {
     std::string language;
     int sequenceNumber = -1;
     int duration = 0;
+    std::vector<YotoChapter> chapters;
 };
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out);
 
 // ---------- Player control ----------
-bool yotoPlayCard(const std::string &cardId);
+bool yotoPlayCard(const std::string &cardId, const std::string &chapterKey = "");
 bool yotoPause();
 bool yotoResume();
 bool yotoStop();
