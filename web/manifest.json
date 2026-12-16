@@ -7,7 +7,7 @@
       "chipFamily": "ESP32-P4",
       "parts": [
         {
-          "path": "firmware/bootloader.bin?v=6858984f75065cff",
+          "path": "firmware/bootloader.bin?v=8f2e6831b2e3c2fb",
           "offset": 8192
         },
         {
@@ -19,7 +19,7 @@
           "offset": 61440
         },
         {
-          "path": "firmware/yoto_touch.bin?v=df499f15913db46d",
+          "path": "firmware/yoto_touch.bin?v=a282dd3ef17172e9",
           "offset": 131072
         }
       ]

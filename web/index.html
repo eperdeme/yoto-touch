@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>yoto-touch — Web Installer &amp; USB Setup</title>
-  <link rel="stylesheet" href="style.css?v=08669818dfdfceca">
+  <link rel="stylesheet" href="style.css?v=5409096ac4d5b93a">
   <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
 </head>
 <body>
@@ -64,7 +64,7 @@
       <div class="channel-grid" id="channel-grid" role="radiogroup" aria-label="Firmware channel"></div>
 
       <div class="flash-actions">
-        <esp-web-install-button id="flash-button" manifest="manifest.json?v=7bc565754d5d265d">
+        <esp-web-install-button id="flash-button" manifest="manifest.json?v=313d16ff131107d1">
           <button class="btn btn-primary" id="flash-activate" slot="activate">Install firmware</button>
           <span slot="unsupported">Use desktop Chrome or Edge to flash this board.</span>
           <span slot="not-allowed">This installer requires HTTPS or localhost.</span>
@@ -142,6 +142,28 @@
 
       <div class="status-box" id="cfg-status" role="status" hidden></div>
 
+      <details class="diag-details" id="diag-details">
+        <summary>Device Diagnostics &amp; Card JSON Export (no SD removal needed)</summary>
+        <p class="muted diag-note">
+          Pull live system stats, list cached cards, or inspect raw SD sidecar and live <code>/content/</code> JSON blobs straight from your connected CrowPanel over USB.
+        </p>
+        <div class="diag-controls">
+          <button class="btn btn-small btn-ghost" id="diag-load-btn" type="button" disabled>Load Device Info &amp; Cards</button>
+          <select class="diag-select" id="diag-card-select" disabled>
+            <option value="">Connect board and load cards first...</option>
+          </select>
+          <button class="btn btn-small btn-ghost" id="diag-sd-btn" type="button" disabled>Fetch SD Sidecar</button>
+          <button class="btn btn-small btn-ghost" id="diag-live-btn" type="button" disabled>Fetch Live /content/</button>
+        </div>
+        <div class="diag-sysinfo" id="diag-sysinfo" hidden></div>
+        <div class="diag-controls">
+          <label class="diag-check"><input type="checkbox" id="diag-redact" checked> Redact personal IDs</label>
+          <button class="btn btn-small btn-ghost" id="diag-copy-btn" type="button" disabled>Copy JSON</button>
+          <button class="btn btn-small btn-ghost" id="diag-dl-btn" type="button" disabled>Download .json</button>
+        </div>
+        <pre class="serial-log diag-json" id="diag-json">Connect board and click "Load Device Info &amp; Cards".</pre>
+      </details>
+
       <details class="console-details" open>
         <summary>
           <span>USB Serial Log</span>
@@ -189,6 +211,6 @@
     </footer>
   </main>
 
-  <script type="module" src="installer.js?v=6db8f718fff1dc19"></script>
+  <script type="module" src="installer.js?v=7e4439ce6b8a67aa"></script>
 </body>
 </html>

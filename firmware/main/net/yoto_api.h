@@ -100,6 +100,7 @@ struct YotoCardDetail {
     std::vector<YotoChapter> chapters;
 };
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out);
+bool yotoFetchRawContentJson(const std::string &cardId, std::string &outJson);
 
 // ---------- Player control ----------
 bool yotoPlayCard(const std::string &cardId, const std::string &chapterKey = "");

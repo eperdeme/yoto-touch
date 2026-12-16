@@ -26,6 +26,11 @@ void net_fetch_detail_cover(const std::string &cardId);
 void net_fill_cover(int libraryIndex);
 void net_sign_out();
 
+// Blocking helper (safe from console/non-UI tasks): asks Core-0 netTask to fetch
+// GET /content/{cardId} and returns the raw JSON response.
+bool net_fetch_raw_content(const std::string &cardId, std::string &outJson,
+                           uint32_t timeoutMs = 12000);
+
 // Non-blocking mailbox pollers (called from LVGL UI thread on Core 1)
 bool net_needs_setup();
 bool net_pop_status(std::string &outStatus);

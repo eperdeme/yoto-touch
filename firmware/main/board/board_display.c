@@ -57,8 +57,10 @@ static esp_err_t blight_init(void) {
 esp_err_t board_backlight_set(uint32_t brightness) {
     if (brightness > 100) brightness = 100;
     s_brightness = brightness;
-    // Elecrow's duty curve: 11-bit timer, usable range starts ~200.
-    uint32_t duty = brightness ? (brightness * 18 + 200) : 0;
+    // Elecrow's duty curve: 11-bit timer (2048 max). At 100%, drive 2048 for
+    // true continuous DC high on the MT9201 EN pin instead of a ~200ns off-pulse.
+    uint32_t duty = (brightness >= 100) ? (1U << 11)
+                                        : (brightness ? (brightness * 18 + 200) : 0);
     esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     if (err != ESP_OK) return err;
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);

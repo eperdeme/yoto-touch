@@ -14,6 +14,8 @@ let lineWaiter = null;
 let catalogue = { repository: DEFAULT_REPO, editions: [] };
 let selectedEditionId = 'stable';
 const releaseBodyByTag = new Map();
+let lastRawDumpJson = '';
+let lastDumpMeta = { id: 'card', source: 'sd' };
 
 function appendLog(msg) {
   const box = byId('serial-log');
@@ -40,10 +42,41 @@ function toBase64Utf8(str) {
   return btoa(bin);
 }
 
+function decodeBase64ChunksUtf8(chunks) {
+  if (!chunks || !chunks.length) return '';
+  const arrays = chunks.map((b64) => {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  });
+  const totalLen = arrays.reduce((sum, a) => sum + a.length, 0);
+  const merged = new Uint8Array(totalLen);
+  let off = 0;
+  for (const a of arrays) {
+    merged.set(a, off);
+    off += a.length;
+  }
+  return dec.decode(merged);
+}
+
+function setDiagCardsEnabled(hasCards) {
+  byId('diag-card-select').disabled = !hasCards;
+  byId('diag-sd-btn').disabled = !hasCards;
+  byId('diag-live-btn').disabled = !hasCards;
+}
+
 function setControlsEnabled(enabled) {
   byId('save-btn').disabled = !enabled;
   byId('reboot-btn').disabled = !enabled;
   byId('clear-btn').disabled = !enabled;
+  byId('diag-load-btn').disabled = !enabled;
+  if (!enabled) {
+    setDiagCardsEnabled(false);
+  } else {
+    const sel = byId('diag-card-select');
+    setDiagCardsEnabled(Boolean(sel && sel.value));
+  }
   byId('connect-btn').hidden = enabled;
   byId('disconnect-btn').hidden = !enabled;
   const pill = byId('conn-state');
@@ -493,11 +526,21 @@ async function readLoop() {
       for (const raw of lines) {
         const line = raw.trim();
         if (!line) continue;
+        if (line.startsWith('YOTO CHUNK ')) {
+          if (lineWaiter) lineWaiter.chunks.push(line.slice(11));
+          continue;
+        }
         appendLog(line);
         if (lineWaiter && (line.startsWith('YOTO OK') || line.startsWith('YOTO ERR'))) {
-          const resolve = lineWaiter.resolve;
+          const { resolve, chunks } = lineWaiter;
           lineWaiter = null;
-          resolve(line);
+          let data = '';
+          try {
+            data = decodeBase64ChunksUtf8(chunks);
+          } catch (err) {
+            appendLog(`Chunk decode warning: ${err.message}`);
+          }
+          resolve({ reply: line, data });
         }
       }
     }
@@ -510,7 +553,7 @@ async function readLoop() {
   }
 }
 
-async function sendCommand(cmd, timeoutMs = 4000) {
+async function sendCommandWithData(cmd, timeoutMs = 4000) {
   if (!writer || !reading) throw new Error('Board is not connected');
   if (lineWaiter) throw new Error('Another command is already in flight');
 
@@ -522,17 +565,23 @@ async function sendCommand(cmd, timeoutMs = 4000) {
       }
     }, timeoutMs);
     lineWaiter = {
-      resolve: (line) => { clearTimeout(timer); resolve(line); },
-      reject:  (err)  => { clearTimeout(timer); reject(err); },
+      chunks: [],
+      resolve: (res) => { clearTimeout(timer); resolve(res); },
+      reject:  (err) => { clearTimeout(timer); reject(err); },
     };
   });
 
   await writer.write(enc.encode(`${cmd}\n`));
-  const reply = await replyPromise;
-  if (reply.startsWith('YOTO ERR')) {
-    throw new Error(reply.replace(/^YOTO ERR\s*/, '') || 'device rejected command');
+  const res = await replyPromise;
+  if (res.reply.startsWith('YOTO ERR')) {
+    throw new Error(res.reply.replace(/^YOTO ERR\s*/, '') || 'device rejected command');
   }
-  return reply;
+  return res;
+}
+
+async function sendCommand(cmd, timeoutMs = 4000) {
+  const res = await sendCommandWithData(cmd, timeoutMs);
+  return res.reply;
 }
 
 function parseKv(reply) {
@@ -636,11 +685,138 @@ async function handleClearConfig() {
   }
 }
 
+function redactJsonValue(val) {
+  const sensitiveKeys = new Set(['userid', 'familyid', 'accountid', 'createdby', 'ownerid', 'email']);
+  if (Array.isArray(val)) return val.map(redactJsonValue);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (sensitiveKeys.has(k.toLowerCase()) && typeof v === 'string' && v.length > 0) {
+        out[k] = '<redacted>';
+      } else {
+        out[k] = redactJsonValue(v);
+      }
+    }
+    return out;
+  }
+  if (typeof val === 'string') {
+    if (val.startsWith('auth0|')) return '<redacted-auth0>';
+    if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(val)) return '<redacted-email>';
+  }
+  return val;
+}
+
+function getFormattedDumpJson() {
+  if (!lastRawDumpJson) return '';
+  const shouldRedact = Boolean(byId('diag-redact')?.checked);
+  try {
+    let parsed = JSON.parse(lastRawDumpJson);
+    if (shouldRedact) parsed = redactJsonValue(parsed);
+    return JSON.stringify(parsed, null, 2);
+  } catch (_) {
+    return lastRawDumpJson;
+  }
+}
+
+function refreshDumpPreview() {
+  const box = byId('diag-json');
+  const hasDump = Boolean(lastRawDumpJson);
+  byId('diag-copy-btn').disabled = !hasDump;
+  byId('diag-dl-btn').disabled = !hasDump;
+  if (box && hasDump) {
+    box.textContent = getFormattedDumpJson();
+  }
+}
+
+async function handleDiagLoad() {
+  const loadBtn = byId('diag-load-btn');
+  const sysEl = byId('diag-sysinfo');
+  const sel = byId('diag-card-select');
+  loadBtn.disabled = true;
+  try {
+    const sysReply = await sendCommand('YOTO SYSINFO', 4000);
+    const kv = parseKv(sysReply);
+    const intKb = kv.internal ? Math.round(Number(kv.internal) / 1024) : '?';
+    const psMb = kv.psram ? (Number(kv.psram) / 1048576).toFixed(1) : '?';
+    sysEl.hidden = false;
+    sysEl.textContent = `fw=v${kv.fw || '?'} · cards=${kv.cards || '0'} · psramCovers=${kv.covers || '0'} · freeInt=${intKb}KB · freePsram=${psMb}MB · SD=${kv.sd_free_mb || '?'}/${kv.sd_total_mb || '?'}MB · rssi=${kv.rssi || '0'} · bl=${kv.bl || '?'}% · player=${kv.dev || '-'}`;
+
+    const listRes = await sendCommandWithData('YOTO LIST 50', 10000);
+    const cards = listRes.data ? JSON.parse(listRes.data) : [];
+    sel.textContent = '';
+    if (!cards.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No cards loaded on device yet';
+      sel.append(opt);
+      setDiagCardsEnabled(false);
+    } else {
+      for (const c of cards) {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = `${c.title || c.id} (${c.id}${c.shareType ? `, ${c.shareType}` : ''})`;
+        sel.append(opt);
+      }
+      setDiagCardsEnabled(true);
+    }
+    setCfgStatus('ok', `Loaded ${cards.length} cards from device.`);
+  } catch (err) {
+    setCfgStatus('err', `Diagnostics load failed: ${err.message}`);
+  } finally {
+    loadBtn.disabled = !writer;
+  }
+}
+
+async function handleDiagDump(source) {
+  const cardId = byId('diag-card-select')?.value;
+  if (!cardId) return;
+  setDiagCardsEnabled(false);
+  byId('diag-json').textContent = `Fetching ${source} JSON for ${cardId}...`;
+  try {
+    const cmd = source === 'live' ? `YOTO DUMP LIVE ${cardId}` : `YOTO DUMP SD ${cardId}`;
+    const res = await sendCommandWithData(cmd, source === 'live' ? 15000 : 8000);
+    lastRawDumpJson = res.data || '';
+    lastDumpMeta = { id: cardId, source };
+    refreshDumpPreview();
+    setCfgStatus('ok', `Fetched ${lastRawDumpJson.length} bytes (${source}) for ${cardId}.`);
+  } catch (err) {
+    byId('diag-json').textContent = `Failed (${source}): ${err.message}`;
+    setCfgStatus('err', `Dump failed: ${err.message}`);
+  } finally {
+    setDiagCardsEnabled(Boolean(writer && byId('diag-card-select')?.value));
+  }
+}
+
 byId('connect-btn').addEventListener('click', connectBoard);
 byId('disconnect-btn').addEventListener('click', () => disconnectSerial(false));
 byId('cfg-form').addEventListener('submit', handleSave);
 byId('reboot-btn').addEventListener('click', handleReboot);
 byId('clear-btn').addEventListener('click', handleClearConfig);
+byId('diag-load-btn').addEventListener('click', handleDiagLoad);
+byId('diag-sd-btn').addEventListener('click', () => handleDiagDump('sd'));
+byId('diag-live-btn').addEventListener('click', () => handleDiagDump('live'));
+byId('diag-redact').addEventListener('change', refreshDumpPreview);
+byId('diag-copy-btn').addEventListener('click', async () => {
+  const txt = getFormattedDumpJson();
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    setCfgStatus('ok', 'Copied formatted JSON to clipboard.');
+  } catch (err) {
+    setCfgStatus('err', `Clipboard copy failed: ${err.message}`);
+  }
+});
+byId('diag-dl-btn').addEventListener('click', () => {
+  const txt = getFormattedDumpJson();
+  if (!txt) return;
+  const blob = new Blob([txt + '\n'], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `yoto-${lastDumpMeta.id}-${lastDumpMeta.source}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 byId('toggle-pw').addEventListener('click', () => {
   const input = byId('wifi-pass');
   const btn = byId('toggle-pw');

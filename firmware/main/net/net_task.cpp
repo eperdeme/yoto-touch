@@ -36,6 +36,7 @@ enum NetCmd : uint8_t {
     NET_FETCH_MANIFEST,
     NET_FETCH_DETAIL,
     NET_FETCH_DETAIL_COVER,
+    NET_DUMP_CONTENT,
     NET_SIGN_OUT,
 };
 
@@ -93,6 +94,11 @@ static bool s_cacheFillSaved = false;
 
 static bool s_toastReady = false;
 static NetToast s_toast;
+
+static std::atomic<int> s_dumpSeq{0};
+static int s_dumpDoneSeq = 0;
+static bool s_dumpOk = false;
+static std::string s_dumpJson;
 
 static void postStatus(const char *msg) {
     if (!s_mboxMtx) return;
@@ -303,7 +309,11 @@ static bool fillOneCover(int index) {
     uint8_t *rgb = nullptr;
     if (!yotoDownloadCover(coverUrl, &rgb, THUMB_SIZE)) return false;
     bool saved = sdcache::saveCover(cardId, rgb, THUMB_BYTES);
-    heap_caps_free(rgb);
+    if (saved && cover_cache_count() < COVER_CACHE_MAX_RESIDENT && !cover_cache_has(cardId)) {
+        cover_cache_insert(cardId, rgb);  // transfers ownership into 240-cover PSRAM cache
+    } else {
+        heap_caps_free(rgb);
+    }
     return saved;
 }
 
@@ -407,6 +417,16 @@ static void handleCommand(const NetRequest &req) {
         s_detailCoverReady = true;
         xSemaphoreGive(s_mboxMtx);
         if (!ok && pixels) heap_caps_free(pixels);
+        break;
+    }
+    case NET_DUMP_CONTENT: {
+        std::string raw;
+        bool ok = board_wifi_connected() && yotoFetchRawContentJson(req.strArg, raw);
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_dumpJson = ok ? std::move(raw) : std::string();
+        s_dumpOk = ok;
+        s_dumpDoneSeq = req.intArg;
+        xSemaphoreGive(s_mboxMtx);
         break;
     }
     case NET_SIGN_OUT:
@@ -553,6 +573,30 @@ void net_fill_cover(int libraryIndex) {
     wakeWorker();
 }
 void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
+
+bool net_fetch_raw_content(const std::string &cardId, std::string &outJson, uint32_t timeoutMs) {
+    outJson.clear();
+    if (!s_ctrlQueue || !s_mboxMtx || cardId.empty() || !board_wifi_connected()) return false;
+    int seq = s_dumpSeq.fetch_add(1) + 1;
+    sendReq(NET_DUMP_CONTENT, seq, cardId.c_str());
+
+    uint32_t waited = 0;
+    while (waited < timeoutMs) {
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        bool done = (s_dumpDoneSeq == seq);
+        bool ok = false;
+        if (done) {
+            ok = s_dumpOk;
+            if (ok) outJson = std::move(s_dumpJson);
+            s_dumpJson.clear();
+        }
+        xSemaphoreGive(s_mboxMtx);
+        if (done) return ok;
+        vTaskDelay(pdMS_TO_TICKS(25));
+        waited += 25;
+    }
+    return false;
+}
 
 bool net_needs_setup() {
     return s_needsSetup.load();

@@ -396,12 +396,10 @@ static int nextPrefetchPage() {
         return false;
     };
 
-    for (int d = 0; d <= 1; d++) {
-        int a = g_app.currentPage + d;
-        if (a >= 0 && a < total && pageNeedsCover(a)) return a;
-        if (d == 0) continue;
-        int b = g_app.currentPage - d;
-        if (b >= 0 && b < total && pageNeedsCover(b)) return b;
+    static const int kOffsets[] = {0, 1, -1, 2, 3, 4};
+    for (int d : kOffsets) {
+        int p = g_app.currentPage + d;
+        if (p >= 0 && p < total && pageNeedsCover(p)) return p;
     }
     return -1;
 }
@@ -550,22 +548,39 @@ static void uiPollTimerCb(lv_timer_t *) {
         net_fetch_device_state();
     }
 
-    // 9. Gentle background SD cover cache warm-up for offline browsing
+    // 9. Fast background SD cover cache warm-up in visible page order
     if (!g_app.libraryCards.empty() && board_wifi_connected() && sdcache::ready() &&
         !ui_grid_is_loading() && !ui_grid_has_pending_page() && !s_cacheFillInFlight &&
         s_cacheFillIndex < (int)g_app.libraryCards.size() &&
-        (now - s_lastCacheFillMs > 1200)) {
+        (now - s_lastCacheFillMs > 80)) {
         s_lastCacheFillMs = now;
-        for (int attempts = 0; attempts < (int)g_app.libraryCards.size(); attempts++) {
-            int idx = (s_cacheFillIndex + attempts) % (int)g_app.libraryCards.size();
-            const CardMeta &c = g_app.libraryCards[idx];
+        const int visCount = (int)g_app.visibleCardIdx.size();
+        const int startVis = visCount > 0 ? ((g_app.currentPage * PAGE_SIZE) % visCount) : 0;
+        bool queued = false;
+        for (int off = 0; off < visCount; off++) {
+            int libIdx = g_app.visibleCardIdx[(startVis + off) % visCount];
+            if (libIdx < 0 || libIdx >= (int)g_app.libraryCards.size()) continue;
+            const CardMeta &c = g_app.libraryCards[libIdx];
             if (!c.id.empty() && !c.coverUrl.empty() && !sdcache::hasCover(c.id)) {
-                s_cacheFillIndex = idx;
                 s_cacheFillInFlight = true;
-                net_fill_cover(idx);
+                net_fill_cover(libIdx);
+                queued = true;
                 break;
             }
-            if (attempts + 1 == (int)g_app.libraryCards.size()) {
+        }
+        if (!queued) {
+            for (int attempts = 0; attempts < (int)g_app.libraryCards.size(); attempts++) {
+                int idx = (s_cacheFillIndex + attempts) % (int)g_app.libraryCards.size();
+                const CardMeta &c = g_app.libraryCards[idx];
+                if (!c.id.empty() && !c.coverUrl.empty() && !sdcache::hasCover(c.id)) {
+                    s_cacheFillIndex = idx;
+                    s_cacheFillInFlight = true;
+                    net_fill_cover(idx);
+                    queued = true;
+                    break;
+                }
+            }
+            if (!queued) {
                 s_cacheFillIndex = (int)g_app.libraryCards.size();
             }
         }

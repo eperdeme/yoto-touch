@@ -327,6 +327,52 @@ static bool test_cover_png_decode_and_letterbox() {
     return true;
 }
 
+static bool test_summary_sidecar_enriches_from_content_endpoint() {
+    std::string sd = makeTempSd("api7");
+    resetEnv(sd);
+    host_nvs_set_str("yoto_auth", "refresh", "ref-sum");
+    host_nvs_set_str("yoto_auth", "access", "acc-sum");
+    yotoApiInit();
+
+    int contentCalls = 0;
+    host_http_set_handler([&](const HttpCall &c) -> HttpResponse {
+        if (c.url.find("/card/family/library") != std::string::npos) {
+            return {200, "{\"cards\":[{\"cardId\":\"sum-1\",\"title\":\"Summary Book\","
+                         "\"metadata\":{\"author\":\"Jane Author\",\"media\":{\"duration\":600}}}]}"};
+        }
+        if (c.url.find("/content/sum-1") != std::string::npos) {
+            contentCalls++;
+            return {200, "{\"card\":{\"cardId\":\"sum-1\",\"title\":\"Summary Book\","
+                         "\"metadata\":{\"author\":\"Jane Author\","
+                         "\"description\":\"A full book blurb fetched from /content.\"},"
+                         "\"content\":{\"chapters\":[{\"key\":\"01\",\"title\":\"Intro\","
+                         "\"tracks\":[{\"duration\":120}]},{\"key\":\"02\",\"title\":\"Ch 2\","
+                         "\"tracks\":[{\"duration\":480}]}]}}}"};
+        }
+        return {404, ""};
+    });
+
+    YotoCardList cards;
+    TEST_ASSERT(yotoFetchLibrary(cards));
+    TEST_ASSERT_EQ(cards.size(), 1u);
+
+    // Summary sidecar on SD lacks description and chapters -> must fetch /content/sum-1
+    YotoCardDetail det;
+    TEST_ASSERT(yotoFetchCardDetail("sum-1", det));
+    TEST_ASSERT_EQ(contentCalls, 1);
+    TEST_ASSERT_STR_EQ(det.description, "A full book blurb fetched from /content.");
+    TEST_ASSERT_EQ(det.chapters.size(), 2u);
+    TEST_ASSERT_STR_EQ(det.chapters[0].title, "Intro");
+
+    // Switch offline -> enriched SD sidecar now satisfies detail without network!
+    host_http_set_handler([](const HttpCall &) -> HttpResponse { return {-1, ""}; });
+    YotoCardDetail det2;
+    TEST_ASSERT(yotoFetchCardDetail("sum-1", det2));
+    TEST_ASSERT_STR_EQ(det2.description, "A full book blurb fetched from /content.");
+    TEST_ASSERT_EQ(det2.chapters.size(), 2u);
+    return true;
+}
+
 int main() {
     RUN_TEST(test_device_code_flow_and_nvs_persistence);
     RUN_TEST(test_refresh_token_rotation_and_transient_safety);
@@ -334,6 +380,7 @@ int main() {
     RUN_TEST(test_library_parse_series_podcast_and_fallback);
     RUN_TEST(test_multi_device_and_volume_clamping);
     RUN_TEST(test_cover_png_decode_and_letterbox);
+    RUN_TEST(test_summary_sidecar_enriches_from_content_endpoint);
 
     printf("test_yoto_api: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

@@ -1252,33 +1252,65 @@ bool yotoFetchLibrary(YotoCardList &out) {
 
 // ---------- Card detail ----------
 
+bool yotoFetchRawContentJson(const std::string &cardId, std::string &outJson) {
+    outJson.clear();
+    if (cardId.empty()) return false;
+    PsramString body = apiGet("/content/" + cardId);
+    if (body.empty()) return false;
+    s_lastDetailJsonBytes = body.size();
+    outJson.assign(body.c_str(), body.size());
+    return true;
+}
+
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
     out = YotoCardDetail();
 
     std::string cachedJson;
+    bool haveSidecar = false;
     if (sdcache::loadDetailJson(cardId, cachedJson)) {
         ESP_LOGI(TAG, "detail %s from SD sidecar (%u bytes)", cardId.c_str(),
                  (unsigned)cachedJson.size());
-        return parseCardDetailJson(cachedJson, out);
+        haveSidecar = parseCardDetailJson(cachedJson, out);
+        if (haveSidecar && !out.description.empty() && !out.chapters.empty()) {
+            return true;
+        }
     }
 
     PsramString body = apiGet("/content/" + cardId);
-    if (body.empty()) return yotoFetchFamilyLibraryCardDetail(cardId, out);
-
-    s_lastDetailJsonBytes = body.size();
-    JsonDocument doc(&s_jsonAllocator);
-    if (deserializeJson(doc, body.c_str(), body.size()) != DeserializationError::Ok) {
-        return yotoFetchFamilyLibraryCardDetail(cardId, out);
+    if (body.empty()) {
+        return haveSidecar ? true : yotoFetchFamilyLibraryCardDetail(cardId, out);
     }
 
-    JsonObjectConst card = doc["card"].as<JsonObjectConst>();
-    if (card.isNull()) card = doc.as<JsonObjectConst>();
+    s_lastDetailJsonBytes = body.size();
+    std::string liveJson(body.c_str(), body.size());
+    YotoCardDetail live;
+    if (!parseCardDetailJson(liveJson, live)) {
+        return haveSidecar ? true : yotoFetchFamilyLibraryCardDetail(cardId, out);
+    }
 
-    JsonObjectConst meta = card["metadata"].as<JsonObjectConst>();
-    JsonObjectConst content = card["content"].as<JsonObjectConst>();
-    fillDetailFromObjects(card, meta, content, out);
+    if (out.description.empty() && !live.description.empty()) out.description = live.description;
+    if (out.author.empty() && !live.author.empty())           out.author = live.author;
+    if (out.narrator.empty() && !live.narrator.empty())       out.narrator = live.narrator;
+    if (out.genre.empty() && !live.genre.empty())             out.genre = live.genre;
+    if (out.language.empty() && !live.language.empty())       out.language = live.language;
+    if (out.series.empty() && !live.series.empty()) {
+        out.series = live.series;
+        out.sequenceNumber = live.sequenceNumber;
+    }
+    if (out.duration <= 0 && live.duration > 0) out.duration = live.duration;
+    if (out.chapters.empty() && !live.chapters.empty()) {
+        out.chapters = std::move(live.chapters);
+        out.chapterCount = live.chapterCount;
+        out.trackCount = live.trackCount;
+    } else if (out.chapterCount == 0 && live.chapterCount > 0) {
+        out.chapterCount = live.chapterCount;
+        out.trackCount = live.trackCount;
+    }
 
-    if (out.description.empty()) {
+    if (!out.description.empty() || !out.chapters.empty()) {
+        sdcache::saveDetailJson(cardId, liveJson.c_str(), liveJson.size());
+    }
+    if (out.description.empty() && !haveSidecar) {
         yotoFetchFamilyLibraryCardDetail(cardId, out);
     }
     return true;
