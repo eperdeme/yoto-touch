@@ -155,7 +155,7 @@ static esp_err_t lvgl_init(void) {
             .buff_dma = false,
             .buff_spiram = true,
             .sw_rotate = false,
-            .swap_bytes = true,
+            .swap_bytes = false,
             .full_refresh = false,
             .direct_mode = false,
         },

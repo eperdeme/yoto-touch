@@ -25,12 +25,12 @@ co-processor over ESP-Hosted SDIO).
   32 MB hex PSRAM @ 200 MHz)
 - **Display**: 1024×600 EK79007 MIPI-DSI (2 lanes @ 900 Mbps, DPI 51 MHz RGB565);
   needs LDO ch3=2500mV + ch4=3300mV before DSI init; `esp_lvgl_port` double-buffered
-  in PSRAM with `swap_bytes = true`
+  in PSRAM with `swap_bytes = false`
 - **Touch**: GT911 on I2C (SDA=45, SCL=46, RST=40, INT=42; addr 0x5D then 0x14)
 - **SD card**: SDMMC slot 0, 1-bit (CLK=43, CMD=44, D0=39)
 - **Backlight**: GPIO 31, LEDC 30 kHz 11-bit, duty = brightness×18+200
 - **WiFi**: onboard ESP32-C6 over ESP-Hosted SDIO (`esp_wifi_remote` — standard
-  `esp_wifi` API works); slot 1 CMD=19 CLK=18 D0=14 D1=15, reset=32
+  `esp_wifi` API works); slot 1 4-bit CMD=19 CLK=18 D0=17 D1=16 D2=15 D3=14, reset=32
 
 ## Build and Test
 

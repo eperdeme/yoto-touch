@@ -1,7 +1,7 @@
 #pragma once
 // App-wide configuration constants for CrowPanel Advanced 9" (1024x600).
 
-#define YOTO_TOUCH_VERSION       "2.0.1"
+#define YOTO_TOUCH_VERSION       "2.0.2"
 #define YOTO_WEB_INSTALLER_URL "https://eperdeme.github.io/yoto-touch/"
 
 // Grid layout: 5x2 = 10 cards per page.
