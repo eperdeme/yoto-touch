@@ -34,7 +34,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build esp32p4 (public build without secrets.h)
+        shell: bash
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . /opt/esp/idf/export.sh
           cd firmware
           idf.py set-target esp32p4
           idf.py build
