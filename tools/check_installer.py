@@ -5,6 +5,7 @@ import hashlib
 import json
 import pathlib
 import re
+import struct
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -77,6 +78,28 @@ def main() -> int:
         if max(off, NVS_START) < min(end, NVS_END):
             print(f"FAIL: {rel} [{hex(off)}..{hex(end)}) overlaps NVS [0x9000..0xf000)", file=sys.stderr)
             return 1
+
+        if rel in ("firmware/bootloader.bin", "firmware/yoto_touch.bin"):
+            hdr = bin_file.read_bytes()[:24]
+            if len(hdr) < 24:
+                print(f"FAIL: {rel} truncated header", file=sys.stderr)
+                return 1
+            magic = hdr[0]
+            chip_id = struct.unpack_from("<H", hdr, 12)[0]
+            min_rev, max_rev = struct.unpack_from("<HH", hdr, 15)
+            if magic != 0xE9 or chip_id != 18:
+                print(
+                    f"FAIL: {rel} has magic={hex(magic)} chip_id={chip_id}, expected ESP32-P4 (18)",
+                    file=sys.stderr,
+                )
+                return 1
+            if not (min_rev <= 100 <= max_rev and max_rev < 300):
+                print(
+                    f"FAIL: {rel} targets ESP32-P4 rev {min_rev}..{max_rev}; "
+                    "CrowPanel 9\" V1.2 (ECO2) requires CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y",
+                    file=sys.stderr,
+                )
+                return 1
 
         if query:
             m = re.fullmatch(r"v=([0-9a-f]{16})", query)

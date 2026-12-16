@@ -2,6 +2,10 @@
 # example/V1.2/idf-code (Lesson07 display, Lesson17 WiFi station).
 
 CONFIG_IDF_TARGET="esp32p4"
+# Silicon revision: CrowPanel Advanced 9" V1.2 ships ESP32-P4 ECO2 (< v3.0).
+# ESP-IDF 5.5+ defaults to Rev 3.1, whose bootloader memory map panics on ECO2.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+CONFIG_ESP32P4_REV_MIN_1=y
 CONFIG_IDF_EXPERIMENTAL_FEATURES=y
 
 # Flash: 16MB QIO 80MHz
