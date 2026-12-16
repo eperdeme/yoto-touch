@@ -1,0 +1,42 @@
+name: Firmware CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    name: Host Emulator & Unit/UI Tests (ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache LVGL v9.6.1
+        uses: actions/cache@v4
+        with:
+          path: tools/emu/.cache/lvgl
+          key: lvgl-v9.6.1
+      - name: Run unit, UI, and screenshot smoke tests
+        run: bash tools/emu/tests/run.sh
+      - name: Render PNG screenshots
+        run: bash tools/make_screens.sh tools/emu/build/screens
+      - name: Upload rendered screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: emu-screenshots
+          path: tools/emu/build/screens/*.png
+
+  esp32p4-build:
+    name: ESP32-P4 Firmware Build (ESP-IDF 5.5)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure placeholder secrets & build esp32p4
+        run: |
+          cp firmware/main/secrets.h.example firmware/main/secrets.h
+          cd firmware
+          idf.py set-target esp32p4
+          idf.py build
+          idf.py size

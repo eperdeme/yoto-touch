@@ -73,6 +73,7 @@ Uses the official Yoto API documented at <https://yoto.dev/api/>:
 | `firmware/main/net/` | `http_util.*` (PSRAM + keep-alive), `yoto_api.*`, Core-0 `net_task.*` |
 | `firmware/main/storage/` | SD cache (`covers160/`, `covers320/`, `details/`, `manifest.bin`) |
 | `firmware/main/ui/` | Modular 1024×600 LVGL 9 UI (`ui.cpp`, `ui_grid.cpp`, `ui_detail.cpp`, `ui_modals.cpp`) |
+| `tools/emu/` | Headless LVGL 9 host emulator (`yoto-emu`) + ASan/UBSan unit & UI test suite |
 
 ## Quick start
 
@@ -97,4 +98,8 @@ make fm PORT=/dev/cu.usbmodemXXXX
 
 # Or build cleanly via Docker:
 make docker-build
+
+# Run host unit & UI tests (ASan/UBSan) and render 1024x600 screenshots:
+make test
+make screens
 ```

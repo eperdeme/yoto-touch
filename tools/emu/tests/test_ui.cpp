@@ -1,0 +1,333 @@
+// test_ui.cpp — End-to-end LVGL 9 UI interaction tests on host (1024x600):
+// pagination, swipe gestures, filter buttons, A-Z rail, card detail + PLAY,
+// player controls modal, browse modal, 5-tap dev modal, QR auth overlay, and
+// idle-off wake-touch swallowing.
+#include "test_harness.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#include <vector>
+
+#include "app/app_state.h"
+#include "app/config.h"
+#include "board/board.h"
+#include "esp_lvgl_port.h"
+#include "fixtures.h"
+#include "host_board.h"
+#include "host_http.h"
+#include "host_runtime.h"
+#include "lvgl.h"
+#include "net/net_task.h"
+#include "net/yoto_api.h"
+#include "storage/sd_cache.h"
+#include "ui/ui.h"
+#include "ui/ui_internal.h"
+
+static void pumpWithNet(uint32_t ms = 250) {
+    for (uint32_t t = 0; t < ms; t += 20) {
+        usleep(8000);
+        host_step_ms(20);
+    }
+}
+
+static bool setupUiWithFixtures() {
+    char sdDir[96];
+    snprintf(sdDir, sizeof(sdDir), "/tmp/yoto_test_ui_%d", (int)getpid());
+    std::string cmd = std::string("rm -rf ") + sdDir + " && mkdir -p " + sdDir;
+    if (system(cmd.c_str()) != 0) return false;
+
+    host_runtime_reset();
+    host_http_reset();
+    host_sd_set_root(sdDir);
+    host_sd_set_mounted(true);
+    host_wifi_set_connected(true);
+    host_board_init();
+    sdcache::begin();
+    fixtures::installDefaultHttpMocks();
+
+    host_nvs_set_str("yoto_auth", "refresh", "ref-1");
+    host_nvs_set_str("yoto_auth", "access", "acc-1");
+    host_nvs_set_str("yoto_auth", "device", "dev-bedroom");
+    host_nvs_set_str("yoto_auth", "dev_name", "Bedroom Yoto");
+
+    yotoApiInit();
+    app_state_init();
+
+    YotoCardList cards;
+    if (!yotoFetchLibrary(cards)) return false;
+    std::vector<CardMeta> metas;
+    for (const auto &c : cards) {
+        CardMeta m;
+        m.id = c.cardId;
+        m.title = c.title;
+        m.author = c.author;
+        m.coverUrl = c.coverUrl;
+        m.shareType = c.shareType;
+        m.playbackType = c.playbackType;
+        m.series = c.series;
+        m.sequenceNumber = c.sequenceNumber;
+        m.duration = c.duration;
+        m.addedAt = c.addedAt;
+        m.lastPlayedAt = c.lastPlayedAt;
+        metas.push_back(std::move(m));
+    }
+    sdcache::saveManifest("ui-test-v9", metas);
+
+    ui_init();
+    board_backlight_set(g_app.brightness);
+    net_task_start();
+    pumpWithNet(300);
+    return !g_app.libraryCards.empty();
+}
+
+static bool test_navigation_filters_and_az_rail() {
+    TEST_ASSERT_EQ(g_app.libraryCards.size(), 22u);
+    TEST_ASSERT_EQ(app_state_max_page(), 3);  // 22 cards / 10 per page = 3 pages
+
+    // Next > button -> page 1; Next > again -> page 2; < Prev -> page 1
+    host_touch_tap(218, 562);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 1);
+
+    host_touch_tap(218, 562);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 2);
+
+    host_touch_tap(80, 562);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 1);
+
+    // Swipe left -> next page (page 2), swipe right -> prev page (page 1)
+    host_touch_swipe(700, 300, 200, 300);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 2);
+
+    host_touch_swipe(200, 300, 700, 300);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 1);
+
+    // Podcasts filter button -> 3 podcast cards
+    host_touch_tap(610, 34);
+    pumpWithNet(150);
+    TEST_ASSERT_STR_EQ(g_app.currentSource, "podcasts");
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 3u);
+
+    // Home button -> all 22 cards, page 0
+    host_touch_tap(58, 34);
+    pumpWithNet(200);
+    TEST_ASSERT_STR_EQ(g_app.currentSource, "");
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 22u);
+    TEST_ASSERT_EQ(g_app.currentPage, 0);
+
+    // A-Z rail tap near bottom ('Z') -> jumps to page 2 (Zog)
+    host_touch_tap(1002, 512);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 2);
+
+    // Jump back to 'A' at top -> page 0
+    host_touch_tap(1002, 80);
+    pumpWithNet(200);
+    TEST_ASSERT_EQ(g_app.currentPage, 0);
+    return true;
+}
+
+static bool test_detail_view_play_and_now_playing() {
+    lvgl_port_lock(0);
+    ui_grid_go_to_page(0, -1);
+    lvgl_port_unlock();
+    host_step_ms(60);
+    const CardMeta *first = app_state_visible_card(0);
+    TEST_ASSERT(first != nullptr);
+    std::string expectedId = first->id;
+
+    // Tap tile 0 -> opens card detail
+    host_touch_tap(98, 182);
+    pumpWithNet(300);
+    TEST_ASSERT(ui_detail_is_open_for(expectedId));
+
+    // Tap PLAY button -> closes detail, remembers play, sends /command/card/start
+    host_http_clear_calls();
+    host_touch_tap(864, 526);
+    pumpWithNet(200);
+    TEST_ASSERT(!ui_detail_is_open_for(expectedId));
+    TEST_ASSERT_STR_EQ(g_app.nowPlayingId, expectedId);
+    TEST_ASSERT(g_app.isPlaying);
+    TEST_ASSERT(!g_app.recentCardIds.empty());
+    TEST_ASSERT_STR_EQ(g_app.recentCardIds[0], expectedId);
+
+    bool sawStart = false;
+    for (int tries = 0; tries < 60 && !sawStart; tries++) {
+        for (const auto &c : host_http_calls()) {
+            if (c.url.find("/command/card/start") != std::string::npos &&
+                c.body.find(expectedId) != std::string::npos) {
+                sawStart = true;
+                break;
+            }
+        }
+        if (!sawStart) pumpWithNet(30);
+    }
+    TEST_ASSERT(sawStart);
+    return true;
+}
+
+static bool test_player_browse_and_dev_modals() {
+    // Open Player Controls modal by tapping Now Playing pill
+    host_touch_tap(750, 562);
+    pumpWithNet(200);
+
+    int volBefore = g_app.volume;
+    host_touch_tap(796, 306);  // Volume +
+    pumpWithNet(120);
+    TEST_ASSERT(g_app.volume > volBefore);
+
+    // Pause then Stop
+    host_touch_tap(344, 442);  // Pause
+    pumpWithNet(120);
+    TEST_ASSERT(!g_app.isPlaying);
+
+    host_touch_tap(680, 442);  // Stop (also closes modal)
+    pumpWithNet(150);
+    TEST_ASSERT(g_app.nowPlayingId.empty());
+
+    // Open Browse modal, switch to Authors tab, Close
+    host_touch_tap(733, 34);
+    host_step_ms(100);
+    host_touch_tap(464, 34);  // Authors tab
+    host_step_ms(100);
+    host_touch_tap(958, 34);  // Close
+    host_step_ms(100);
+
+    // Open Developer modal via 5 rapid taps on top-right status zone, then Close
+    for (int i = 0; i < 5; i++) {
+        host_touch_tap(920, 34);
+    }
+    host_step_ms(100);
+    // Close button in devModal (860x520 centered at (82,40), pad 24 -> button at x=106..386, y=482..530)
+    host_touch_tap(240, 506);
+    host_step_ms(100);
+    return true;
+}
+
+static bool test_auth_qr_and_wake_touch_swallow() {
+    // Test real Core-0 -> Core-1 OAuth QR pairing flow via net_sign_out().
+    std::atomic<bool> allowToken{false};
+    host_http_set_handler([&allowToken](const HttpCall &c) -> HttpResponse {
+        HttpResponse r;
+        if (c.url.find("/oauth/device/code") != std::string::npos) {
+            r.status = 200;
+            r.body = "{\"device_code\":\"dev-ui-1\",\"user_code\":\"ABCD-1234\","
+                     "\"verification_uri\":\"https://yoto.io/link\","
+                     "\"verification_uri_complete\":\"https://yoto.io/link?user_code=ABCD-1234\","
+                     "\"expires_in\":300,\"interval\":1}";
+            return r;
+        }
+        if (c.url.find("/oauth/token") != std::string::npos) {
+            if (!allowToken.load()) {
+                r.status = 403;
+                r.body = "{\"error\":\"authorization_pending\"}";
+            } else {
+                r.status = 200;
+                r.body = "{\"access_token\":\"acc-ui-2\",\"refresh_token\":\"ref-ui-2\",\"expires_in\":3600}";
+            }
+            return r;
+        }
+        if (c.url.find("/device-v2/devices/mine") != std::string::npos) {
+            r.status = 200;
+            r.body = fixtures::sampleDevicesJson().c_str();
+            return r;
+        }
+        if (c.url.find("/config") != std::string::npos) {
+            r.status = 200;
+            r.body = fixtures::sampleDeviceConfigJson().c_str();
+            return r;
+        }
+        if (c.url.find("/status") != std::string::npos) {
+            r.status = 200;
+            r.body = fixtures::sampleDeviceStatusJson().c_str();
+            return r;
+        }
+        if (c.url.find("/card/family/library") != std::string::npos) {
+            r.status = 200;
+            r.body = fixtures::sampleLibraryJson().c_str();
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    net_sign_out();
+
+    bool active = false;
+    std::string code, uri;
+    for (int i = 0; i < 40; i++) {
+        pumpWithNet(40);
+        if (net_get_auth_prompt(active, code, uri) && active) break;
+    }
+    TEST_ASSERT(active);
+    TEST_ASSERT_STR_EQ(code, "ABCD-1234");
+    host_step_ms(120);  // Let 30ms UI poll timer render QR overlay
+
+    const uint16_t *fb = host_fb_data();
+    int whitePixels = 0;
+    for (int i = 0; i < BOARD_LCD_H_RES * BOARD_LCD_V_RES; i++) {
+        if (fb[i] == 0xFFFF) whitePixels++;
+    }
+    TEST_ASSERT(whitePixels > 5000);  // QR box + text rendered
+
+    allowToken.store(true);
+    for (int i = 0; i < 60; i++) {
+        pumpWithNet(50);
+        if (!net_get_auth_prompt(active, code, uri) || !active) break;
+    }
+    TEST_ASSERT(!active);
+    host_step_ms(120);  // Let 30ms UI poll timer hide auth overlay
+
+    fixtures::installDefaultHttpMocks();
+    board_touch_note_activity();
+    lvgl_port_lock(0);
+    ui_grid_go_to_page(0, -1);
+    lvgl_port_unlock();
+    host_step_ms(80);
+
+    // Test idle dim (60s) -> off (5m) -> wake touch swallowed!
+    // fadeBacklightTo takes 220ms, so step 300ms for the LVGL animation to settle.
+    host_clock_advance_ms(IDLE_DIM_MS + 500);
+    host_step_ms(300);
+    TEST_ASSERT_EQ(board_backlight_get(), (uint32_t)BL_DIM_PERCENT);
+    TEST_ASSERT(!board_screen_is_off());
+
+    host_clock_advance_ms(IDLE_OFF_MS);
+    host_step_ms(60);
+    TEST_ASSERT_EQ(board_backlight_get(), 0u);
+    TEST_ASSERT(board_screen_is_off());
+
+    // Tap directly over tile 0 while screen is off:
+    // screen MUST wake up, AND tile 0 detail view MUST NOT open!
+    host_touch_tap(98, 182);
+    host_step_ms(260);
+    TEST_ASSERT(!board_screen_is_off());
+    TEST_ASSERT(board_backlight_get() > 0);
+    TEST_ASSERT(!ui_detail_is_open_for(app_state_visible_card(0)->id));
+    return true;
+}
+
+int main() {
+    if (!setupUiWithFixtures()) {
+        fprintf(stderr, "Failed to setup UI test environment\n");
+        return 1;
+    }
+
+    RUN_TEST(test_navigation_filters_and_az_rail);
+    RUN_TEST(test_detail_view_play_and_now_playing);
+    RUN_TEST(test_player_browse_and_dev_modals);
+    RUN_TEST(test_auth_qr_and_wake_touch_swallow);
+
+    printf("test_ui: %d passed, %d failed\n",
+           test_stats().passed, test_stats().failed);
+    int rc = test_stats().failed == 0 ? 0 : 1;
+    fflush(stdout);
+    _exit(rc);
+}

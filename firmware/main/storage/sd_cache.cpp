@@ -31,12 +31,14 @@ struct SdLock {
     ~SdLock() { xSemaphoreGive(s_sdMtx); }
 };
 
-static const char *kRoot           = BOARD_SD_MOUNT_POINT "/yoto";
-static const char *kCoversDir      = BOARD_SD_MOUNT_POINT "/yoto/covers160";
-static const char *kDetailCovDir   = BOARD_SD_MOUNT_POINT "/yoto/covers320";
-static const char *kDetailsDir     = BOARD_SD_MOUNT_POINT "/yoto/details";
-static const char *kDetailsSigPath = BOARD_SD_MOUNT_POINT "/yoto/details.sig";
-static const char *kManifestPath   = BOARD_SD_MOUNT_POINT "/yoto/manifest.bin";
+static std::string s_mountedRoot;
+
+static std::string rootDir()         { return s_mountedRoot + "/yoto"; }
+static std::string coversDir()       { return rootDir() + "/covers160"; }
+static std::string detailCoversDir() { return rootDir() + "/covers320"; }
+static std::string detailsDir()      { return rootDir() + "/details"; }
+static std::string detailsSigPath()  { return rootDir() + "/details.sig"; }
+static std::string manifestPath()    { return rootDir() + "/manifest.bin"; }
 
 static const uint8_t kManifestVersion = 8;
 static bool s_ready = false;
@@ -96,34 +98,38 @@ static bool writeFileAtomic(const std::string &path, const uint8_t *data, size_t
 }
 
 bool begin() {
-    if (s_ready) return true;
     if (!board_sd_mounted()) {
+        s_ready = false;
         ESP_LOGW(TAG, "SD not mounted");
         return false;
     }
+    const char *mp = board_sd_mount_point();
+    std::string nextRoot = (mp && mp[0]) ? std::string(mp) : std::string(BOARD_SD_MOUNT_POINT);
     SdLock lk;
-    ensureDir(kRoot);
-    ensureDir(kCoversDir);
-    ensureDir(kDetailCovDir);
-    ensureDir(kDetailsDir);
+    if (s_ready && s_mountedRoot == nextRoot) return true;
+    s_mountedRoot = nextRoot;
+    ensureDir(rootDir().c_str());
+    ensureDir(coversDir().c_str());
+    ensureDir(detailCoversDir().c_str());
+    ensureDir(detailsDir().c_str());
     s_ready = true;
-    ESP_LOGI(TAG, "cache ready at %s", kRoot);
+    ESP_LOGI(TAG, "cache ready at %s", rootDir().c_str());
     return true;
 }
 
 bool ready() { return s_ready; }
 
-static std::string coverPathIn(const char *dir, const std::string &id) {
-    return std::string(dir) + "/" + id + ".565";
+static std::string coverPathIn(const std::string &dir, const std::string &id) {
+    return dir + "/" + id + ".565";
 }
 
-static bool hasCoverIn(const char *dir, const std::string &id) {
+static bool hasCoverIn(const std::string &dir, const std::string &id) {
     if (!s_ready || id.empty()) return false;
     SdLock lk;
     return fileSize(coverPathIn(dir, id).c_str()) >= 0;
 }
 
-static bool loadCoverIn(const char *dir, const std::string &id, uint8_t *buf, size_t buf_bytes) {
+static bool loadCoverIn(const std::string &dir, const std::string &id, uint8_t *buf, size_t buf_bytes) {
     if (!s_ready || id.empty() || !buf) return false;
     SdLock lk;
     std::string p = coverPathIn(dir, id);
@@ -135,31 +141,31 @@ static bool loadCoverIn(const char *dir, const std::string &id, uint8_t *buf, si
     return ok;
 }
 
-static bool saveCoverIn(const char *dir, const std::string &id, const uint8_t *buf, size_t buf_bytes) {
+static bool saveCoverIn(const std::string &dir, const std::string &id, const uint8_t *buf, size_t buf_bytes) {
     if (!s_ready || id.empty() || !buf) return false;
     SdLock lk;
-    ensureDir(dir);
+    ensureDir(dir.c_str());
     return writeFileAtomic(coverPathIn(dir, id), buf, buf_bytes);
 }
 
-bool hasCover(const std::string &id) { return hasCoverIn(kCoversDir, id); }
+bool hasCover(const std::string &id) { return hasCoverIn(coversDir(), id); }
 bool loadCover(const std::string &id, uint8_t *buf, size_t buf_bytes) {
-    return loadCoverIn(kCoversDir, id, buf, buf_bytes);
+    return loadCoverIn(coversDir(), id, buf, buf_bytes);
 }
 bool saveCover(const std::string &id, const uint8_t *buf, size_t buf_bytes) {
-    return saveCoverIn(kCoversDir, id, buf, buf_bytes);
+    return saveCoverIn(coversDir(), id, buf, buf_bytes);
 }
 
-bool hasDetailCover(const std::string &id) { return hasCoverIn(kDetailCovDir, id); }
+bool hasDetailCover(const std::string &id) { return hasCoverIn(detailCoversDir(), id); }
 bool loadDetailCover(const std::string &id, uint8_t *buf, size_t buf_bytes) {
-    return loadCoverIn(kDetailCovDir, id, buf, buf_bytes);
+    return loadCoverIn(detailCoversDir(), id, buf, buf_bytes);
 }
 bool saveDetailCover(const std::string &id, const uint8_t *buf, size_t buf_bytes) {
-    return saveCoverIn(kDetailCovDir, id, buf, buf_bytes);
+    return saveCoverIn(detailCoversDir(), id, buf, buf_bytes);
 }
 
 static std::string detailPath(const std::string &id) {
-    return std::string(kDetailsDir) + "/" + id + ".json";
+    return detailsDir() + "/" + id + ".json";
 }
 
 bool loadDetailJson(const std::string &id, std::string &outJson) {
@@ -181,7 +187,7 @@ bool loadDetailJson(const std::string &id, std::string &outJson) {
 bool saveDetailJson(const std::string &id, const char *json, size_t len) {
     if (!s_ready || id.empty() || !json || !len || len > 64 * 1024) return false;
     SdLock lk;
-    ensureDir(kDetailsDir);
+    ensureDir(detailsDir().c_str());
     return writeFileAtomic(detailPath(id), (const uint8_t *)json, len);
 }
 
@@ -189,7 +195,7 @@ bool loadDetailsSignature(std::string &outSignature) {
     outSignature.clear();
     if (!s_ready) return false;
     SdLock lk;
-    FILE *f = fopen(kDetailsSigPath, "rb");
+    FILE *f = fopen(detailsSigPath().c_str(), "rb");
     if (!f) return false;
     char buf[65] = {0};
     size_t got = fread(buf, 1, sizeof(buf) - 1, f);
@@ -206,7 +212,7 @@ bool saveDetailsSignature(const std::string &signature) {
     if (!s_ready || signature.empty()) return false;
     SdLock lk;
     std::string data = signature + "\n";
-    return writeFileAtomic(kDetailsSigPath, (const uint8_t *)data.data(), data.size());
+    return writeFileAtomic(detailsSigPath(), (const uint8_t *)data.data(), data.size());
 }
 
 // ----- manifest (v8) -----
@@ -230,7 +236,8 @@ static bool readStr(FILE *f, std::string &out) {
 bool saveManifest(const std::string &sig, const std::vector<CardMeta> &cards) {
     if (!s_ready || sig.size() > 255) return false;
     SdLock lk;
-    std::string tmp = std::string(kManifestPath) + ".tmp";
+    std::string mpath = manifestPath();
+    std::string tmp = mpath + ".tmp";
     remove(tmp.c_str());
     FILE *f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
@@ -257,14 +264,14 @@ bool saveManifest(const std::string &sig, const std::vector<CardMeta> &cards) {
     }
     fclose(f);
     if (!ok) { remove(tmp.c_str()); return false; }
-    remove(kManifestPath);
-    return rename(tmp.c_str(), kManifestPath) == 0;
+    remove(mpath.c_str());
+    return rename(tmp.c_str(), mpath.c_str()) == 0;
 }
 
 bool loadManifest(std::string &outSig, std::vector<CardMeta> &out) {
     if (!s_ready) return false;
     SdLock lk;
-    FILE *f = fopen(kManifestPath, "rb");
+    FILE *f = fopen(manifestPath().c_str(), "rb");
     if (!f) return false;
 
     uint8_t version = 0;
@@ -318,9 +325,9 @@ bool stats(Stats &out) {
     out = {};
     if (!s_ready) return false;
     SdLock lk;
-    out.manifestPresent = fileSize(kManifestPath) >= 0;
-    sumDirFiles(kCoversDir, out.coverCount, out.coverBytes);
-    sumDirFiles(kDetailCovDir, out.detailCoverCount, out.coverBytes);
+    out.manifestPresent = fileSize(manifestPath().c_str()) >= 0;
+    sumDirFiles(coversDir().c_str(), out.coverCount, out.coverBytes);
+    sumDirFiles(detailCoversDir().c_str(), out.detailCoverCount, out.coverBytes);
     board_sd_space(&out.totalMB, &out.freeMB);
     return true;
 }
@@ -340,19 +347,23 @@ static void removeDirContents(const char *dirPath) {
 bool purge() {
     if (!s_ready) return false;
     SdLock lk;
-    removeDirContents(kCoversDir);
-    removeDirContents(kDetailCovDir);
-    removeDirContents(kDetailsDir);
-    remove(kManifestPath);
-    remove(kDetailsSigPath);
-    rmdir(kDetailsDir);
-    rmdir(kDetailCovDir);
-    rmdir(kCoversDir);
-    rmdir(kRoot);
-    ensureDir(kRoot);
-    ensureDir(kCoversDir);
-    ensureDir(kDetailCovDir);
-    ensureDir(kDetailsDir);
+    std::string cDir = coversDir();
+    std::string dCovDir = detailCoversDir();
+    std::string dDir = detailsDir();
+    std::string rDir = rootDir();
+    removeDirContents(cDir.c_str());
+    removeDirContents(dCovDir.c_str());
+    removeDirContents(dDir.c_str());
+    remove(manifestPath().c_str());
+    remove(detailsSigPath().c_str());
+    rmdir(dDir.c_str());
+    rmdir(dCovDir.c_str());
+    rmdir(cDir.c_str());
+    rmdir(rDir.c_str());
+    ensureDir(rDir.c_str());
+    ensureDir(cDir.c_str());
+    ensureDir(dCovDir.c_str());
+    ensureDir(dDir.c_str());
     return true;
 }
 

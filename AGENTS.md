@@ -41,12 +41,16 @@ make fm PORT=/dev/cu.usbmodemXXXX   # flash + monitor
 
 # Or using Docker (espressif/idf:release-v5.5):
 make docker-build
+
+# Host emulator unit/UI tests (ASan/UBSan) and 1024x600 screenshot renders:
+make test
+make screens
 ```
 
 - ESP-IDF v5.5+, target `esp32p4`, managed components in `main/idf_component.yml`
 - Partition: `partitions.csv` — two 6 MB OTA app slots
 - C++17 (`gnu++17`, `-fno-exceptions`); secrets in `firmware/main/secrets.h` (gitignored)
-- No unit tests — verify compilation with `idf.py build` and runtime by flashing and monitoring serial output
+- Host test suite (`tools/emu/tests/run.sh`) validates OAuth/API state machine, SD cache, LRU eviction, and LVGL 9 UI interactions under ASan/UBSan; also verify `esp32p4` compilation with `idf.py build` / `make docker-build` and runtime on hardware
 
 ## Conventions
 

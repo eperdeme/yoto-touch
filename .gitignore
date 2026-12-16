@@ -12,6 +12,10 @@ firmware/sdkconfig.old
 firmware/dependencies.lock
 firmware/managed_components/
 
+# Host emulator
+tools/emu/.cache/
+tools/emu/build/
+
 # Editor
 .vscode/
 .idea/

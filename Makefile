@@ -2,6 +2,9 @@
 # Usage:
 #   make              # build only
 #   make docker-build # build inside espressif/idf:release-v5.5 container
+#   make test         # run host ASan/UBSan unit + UI tests
+#   make emu          # build headless emulator binary
+#   make screens      # render 1024x600 PNG screenshots to tools/emu/build/screens/
 #   make flash        # build + upload
 #   make monitor      # serial monitor
 #   make fm           # build + upload + monitor (the common workflow)
@@ -16,13 +19,22 @@ DIR        := firmware
 PORT       := /dev/cu.usbmodem01
 IDF_IMAGE  := espressif/idf:release-v5.5
 
-.PHONY: build docker-build flash monitor fm menuconfig clean
+.PHONY: build docker-build test emu screens flash monitor fm menuconfig clean
 
 build:
 	cd $(DIR) && $(IDF_EXPORT) && idf.py build
 
 docker-build:
 	docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp -v "$$PWD:/project" -w /project/$(DIR) $(IDF_IMAGE) bash -c "unset IDF_TOOLS_PATH && idf.py set-target esp32p4 && idf.py build"
+
+test:
+	bash tools/emu/tests/run.sh
+
+emu:
+	bash tools/emu/build.sh
+
+screens:
+	bash tools/make_screens.sh
 
 flash:
 	cd $(DIR) && $(IDF_EXPORT) && idf.py -p $(PORT) flash

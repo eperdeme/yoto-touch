@@ -52,6 +52,7 @@ void board_screen_set_off(bool off);
 // Mount the microSD at /sdcard. Returns ESP_OK if mounted.
 esp_err_t board_sd_mount(void);
 bool board_sd_mounted(void);
+const char *board_sd_mount_point(void);
 bool board_sd_space(uint64_t *total_mb, uint64_t *free_mb);
 
 // WiFi station over ESP-Hosted (C6). Blocks until initial got-IP or timeout,

@@ -595,6 +595,7 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_style_border_width(s_grid, 0, 0);
     lv_obj_set_style_pad_all(s_grid, 0, 0);
     lv_obj_set_scrollable(s_grid, false);
+    lv_obj_set_gesture_bubble(s_grid, false);
     lv_obj_add_event_cb(s_grid, onGridGesture, LV_EVENT_GESTURE, nullptr);
 
     const int cellW = kGridW / GRID_COLS;  // 196

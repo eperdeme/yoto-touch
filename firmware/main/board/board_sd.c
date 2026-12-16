@@ -57,6 +57,10 @@ bool board_sd_mounted(void) {
     return s_mounted;
 }
 
+const char *board_sd_mount_point(void) {
+    return BOARD_SD_MOUNT_POINT;
+}
+
 bool board_sd_space(uint64_t *total_mb, uint64_t *free_mb) {
     if (!s_mounted) return false;
     uint64_t total_bytes = 0, free_bytes = 0;

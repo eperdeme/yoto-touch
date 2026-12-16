@@ -178,9 +178,28 @@ static std::string accessTokenSnapshot() {
     return token;
 }
 
+static int s_cachedMaxVolumeLimit = 100;
+static bool s_cachedMaxVolumeKnown = false;
+static uint64_t s_volumeLimitFetchedMs = 0;
+static const uint64_t kVolumeLimitTtlMs = 5ULL * 60ULL * 1000ULL;
+static bool s_configEndpointSupported = true;
+static bool s_statusEndpointSupported = true;
+
 void yotoApiInit() {
     if (!s_authMtx) s_authMtx = xSemaphoreCreateMutex();
+    lockAuth();
+    s_accessToken.clear();
+    s_refreshToken.clear();
+    s_tokenExpiresAt = 0;
+    s_deviceId.clear();
+    s_deviceName.clear();
+    s_cachedMaxVolumeLimit = 100;
+    s_cachedMaxVolumeKnown = false;
+    s_volumeLimitFetchedMs = 0;
+    s_configEndpointSupported = true;
+    s_statusEndpointSupported = true;
     loadTokens();
+    unlockAuth();
     ESP_LOGI(TAG, "tokens loaded, have_access=%d have_refresh=%d device=%s",
              !s_accessToken.empty(), !s_refreshToken.empty(),
              s_deviceId.empty() ? "(none)" : s_deviceId.c_str());
@@ -413,13 +432,6 @@ static bool apiPost(const std::string &path, const std::string &jsonBody = "{}")
 }
 
 // ---------- Devices ----------
-
-static int s_cachedMaxVolumeLimit = 100;
-static bool s_cachedMaxVolumeKnown = false;
-static uint64_t s_volumeLimitFetchedMs = 0;
-static const uint64_t kVolumeLimitTtlMs = 5ULL * 60ULL * 1000ULL;
-static bool s_configEndpointSupported = true;
-static bool s_statusEndpointSupported = true;
 
 bool yotoListDevices(std::vector<YotoDevice> &out) {
     PsramString body = apiGet("/device-v2/devices/mine");

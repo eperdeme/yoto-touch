@@ -1,0 +1,176 @@
+// test_app_state.cpp — Unit tests for library filtering, series sorting,
+// NVS UI/recent-play persistence, and 240-entry PSRAM LRU cover eviction.
+#include "test_harness.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "app/app_state.h"
+#include "app/config.h"
+#include "app/psram.h"
+#include "host_runtime.h"
+
+static void resetAppState() {
+    host_runtime_reset();
+    cover_cache_clear(nullptr);
+    g_app = AppState();
+    app_state_init();
+}
+
+static std::vector<CardMeta> sampleMetas() {
+    std::vector<CardMeta> out;
+    auto add = [&](const char *id, const char *title, const char *author,
+                   const char *share, const char *playback, const char *series,
+                   int seq, const char *added, const char *played) {
+        CardMeta c;
+        c.id = id;
+        c.title = title;
+        c.author = author;
+        c.shareType = share;
+        c.playbackType = playback;
+        c.series = series;
+        c.sequenceNumber = seq;
+        c.addedAt = added;
+        c.lastPlayedAt = played;
+        out.push_back(std::move(c));
+    };
+    add("c1", "Zebra Book", "Alice", "yoto", "story", "Wild Series", 2, "2026-01-01", "");
+    add("c2", "Alpha Book", "Alice", "yoto", "story", "Wild Series", 1, "2026-02-01", "");
+    add("c3", "Mum's Story", "Mum", "myo", "story", "", -1, "2026-03-01", "2026-12-01");
+    add("c4", "Daily Pod", "Host", "yoto", "podcast", "", -1, "2026-04-01", "");
+    return out;
+}
+
+static bool test_filters_and_sorting() {
+    resetAppState();
+    app_state_replace_library(sampleMetas());
+
+    // Default A-Z sort
+    app_state_apply_view(0);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 4u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "c2");  // Alpha Book
+    TEST_ASSERT_STR_EQ(app_state_visible_card(3)->id, "c1");  // Zebra Book
+
+    // Creative filter
+    g_app.currentSource = "creative";
+    app_state_apply_view(0);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 1u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "c3");
+
+    // Podcasts filter
+    g_app.currentSource = "podcasts";
+    app_state_apply_view(0);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 1u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "c4");
+
+    // Series sequence order (#1 before #2 even if Zebra < Alpha inverted)
+    g_app.currentSource.clear();
+    g_app.currentSeries = "Wild Series";
+    app_state_apply_view(0);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 2u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "c2");  // #1
+    TEST_ASSERT_STR_EQ(app_state_visible_card(1)->id, "c1");  // #2
+
+    // Empty "recent" falls back to all cards
+    g_app.currentSeries.clear();
+    g_app.currentSource = "recent";
+    g_app.recentCardIds.clear();
+    g_app.libraryCards[2].lastPlayedAt.clear();
+    app_state_apply_view(0);
+    TEST_ASSERT_STR_EQ(g_app.currentSource, "");
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 4u);
+    return true;
+}
+
+static bool test_recent_history_and_nvs_persistence() {
+    resetAppState();
+    app_state_replace_library(sampleMetas());
+
+    for (int i = 0; i < 55; i++) {
+        char id[16];
+        snprintf(id, sizeof(id), "hist-%02d", i);
+        app_state_remember_played(id);
+    }
+    TEST_ASSERT_EQ(g_app.recentCardIds.size(), (size_t)RECENT_HISTORY_LIMIT);
+    TEST_ASSERT_STR_EQ(g_app.recentCardIds[0], "hist-54");
+
+    // Replaying an earlier card moves it to index 0 without duplicating.
+    app_state_remember_played("hist-40");
+    TEST_ASSERT_STR_EQ(g_app.recentCardIds[0], "hist-40");
+    TEST_ASSERT_EQ(g_app.recentCardIds.size(), (size_t)RECENT_HISTORY_LIMIT);
+
+    g_app.brightness = 72;
+    app_state_save_brightness();
+    g_app.currentPage = 2;
+    app_state_save_ui();
+
+    // Reload UI state into fresh AppState.
+    g_app = AppState();
+    app_state_init();
+    TEST_ASSERT_EQ(g_app.brightness, 72);
+    TEST_ASSERT_STR_EQ(g_app.recentCardIds[0], "hist-40");
+    // Kid-first landing picks "recent" page 0 when recent history exists.
+    TEST_ASSERT_STR_EQ(g_app.currentSource, "recent");
+    TEST_ASSERT_EQ(g_app.restorePage, 0);
+    return true;
+}
+
+static bool test_lru_cover_cache_eviction() {
+    resetAppState();
+
+    std::vector<CardMeta> cards;
+    for (int i = 0; i < 260; i++) {
+        CardMeta c;
+        char id[16], title[32];
+        snprintf(id, sizeof(id), "card-%03d", i);
+        snprintf(title, sizeof(title), "Title %03d", i);
+        c.id = id;
+        c.title = title;
+        cards.push_back(std::move(c));
+    }
+    app_state_replace_library(std::move(cards));
+    app_state_apply_view(0);
+
+    for (int i = 0; i < 260; i++) {
+        uint8_t *buf = psram_alloc_aligned64(THUMB_BYTES);
+        TEST_ASSERT(buf != nullptr);
+        buf[0] = (uint8_t)(i & 0xFF);
+        cover_cache_insert(g_app.libraryCards[i].id, buf);
+    }
+    TEST_ASSERT_EQ(cover_cache_count(), 260u);
+
+    // Protect "card-000" via keep window [0, 10) and "card-020" via nowPlayingId,
+    // and touch "card-015" via get_dsc so it isn't the oldest evicted.
+    g_app.nowPlayingId = "card-020";
+    TEST_ASSERT(cover_cache_get_dsc("card-015") != nullptr);
+
+    int freedCount = 0;
+    bool allDscValid = true;
+    cover_cache_evict(0, 10, [&](const lv_image_dsc_t *dsc) {
+        if (!dsc) allDscValid = false;
+        freedCount++;
+    });
+    TEST_ASSERT(allDscValid);
+
+    TEST_ASSERT_EQ(freedCount, 260 - COVER_CACHE_MAX_RESIDENT);
+    TEST_ASSERT_EQ(cover_cache_count(), (size_t)COVER_CACHE_MAX_RESIDENT);
+    TEST_ASSERT(cover_cache_has("card-000"));  // keep window
+    TEST_ASSERT(cover_cache_has("card-020"));  // nowPlayingId
+    TEST_ASSERT(cover_cache_has("card-015"));  // recently touched
+    TEST_ASSERT(!cover_cache_has("card-010")); // oldest outside keep window -> evicted
+
+    cover_cache_clear(nullptr);
+    TEST_ASSERT_EQ(cover_cache_count(), 0u);
+    return true;
+}
+
+int main() {
+    RUN_TEST(test_filters_and_sorting);
+    RUN_TEST(test_recent_history_and_nvs_persistence);
+    RUN_TEST(test_lru_cover_cache_eviction);
+
+    printf("test_app_state: %d passed, %d failed\n",
+           test_stats().passed, test_stats().failed);
+    return test_stats().failed == 0 ? 0 : 1;
+}
