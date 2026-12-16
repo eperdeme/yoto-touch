@@ -1,0 +1,414 @@
+// ui.cpp — Top-level UI lifecycle, boot splash, QR auth overlay, and 30ms
+// mailbox / idle-backlight / background-prefetch polling timer.
+#include "ui.h"
+#include "ui_internal.h"
+#include "ui_theme.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "esp_timer.h"
+#include "lvgl.h"
+
+#include "app/app_state.h"
+#include "app/config.h"
+#include "board/board.h"
+#include "net/net_task.h"
+#include "storage/sd_cache.h"
+
+static const char *TAG = "ui";
+
+static lv_obj_t *s_bootSplash = nullptr;
+static lv_obj_t *s_bootSplashLabel = nullptr;
+
+static lv_obj_t *s_authOverlay = nullptr;
+static std::string s_authShownCode;
+
+static bool s_screenDimmed = false;
+static uint32_t s_lastPrefetchMs = 0;
+static uint32_t s_lastCacheFillMs = 0;
+static bool s_cacheFillInFlight = false;
+static int s_cacheFillIndex = 0;
+
+static uint64_t nowMs() {
+    return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+void ui_set_boot_splash_text(const char *text) {
+    if (s_bootSplashLabel) {
+        lv_label_set_text(s_bootSplashLabel, text ? text : "Waking up...");
+    }
+}
+
+void ui_hide_boot_splash() {
+    if (!s_bootSplash) return;
+    lv_obj_delete_async(s_bootSplash);
+    s_bootSplash = nullptr;
+    s_bootSplashLabel = nullptr;
+}
+
+void ui_hide_auth_overlay() {
+    if (s_authOverlay) {
+        lv_obj_delete_async(s_authOverlay);
+        s_authOverlay = nullptr;
+    }
+    s_authShownCode.clear();
+}
+
+void ui_show_auth_overlay(const std::string &userCode, const std::string &uri) {
+    if (s_authOverlay && s_authShownCode == userCode) return;
+    if (s_authOverlay) {
+        lv_obj_delete(s_authOverlay);
+        s_authOverlay = nullptr;
+    }
+    s_authShownCode = userCode;
+
+    s_authOverlay = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(s_authOverlay, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
+    lv_obj_align(s_authOverlay, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(s_authOverlay, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_opa(s_authOverlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_authOverlay, 0, 0);
+    lv_obj_set_style_radius(s_authOverlay, 0, 0);
+    lv_obj_set_style_pad_all(s_authOverlay, 40, 0);
+    lv_obj_set_scrollable(s_authOverlay, false);
+    lv_obj_set_flex_flow(s_authOverlay, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_authOverlay, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_authOverlay, 48, 0);
+
+    std::string qrUrl = uri;
+    if (!qrUrl.empty() && qrUrl.find('?') == std::string::npos && !userCode.empty()) {
+        qrUrl += "?user_code=" + userCode;
+    }
+
+    lv_obj_t *qrBox = lv_obj_create(s_authOverlay);
+    lv_obj_set_size(qrBox, 288, 288);
+    lv_obj_set_style_bg_color(qrBox, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(qrBox, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(qrBox, 20, 0);
+    lv_obj_set_style_border_width(qrBox, 0, 0);
+    lv_obj_set_style_pad_all(qrBox, 14, 0);
+    lv_obj_set_scrollable(qrBox, false);
+
+    lv_obj_t *qr = lv_qrcode_create(qrBox);
+    lv_qrcode_set_size(qr, 260);
+    lv_qrcode_set_dark_color(qr, lv_color_hex(theme::kBgCanvas));
+    lv_qrcode_set_light_color(qr, lv_color_white());
+    if (!qrUrl.empty()) {
+        lv_qrcode_update(qr, qrUrl.c_str(), qrUrl.size());
+    }
+    lv_obj_center(qr);
+
+    lv_obj_t *col = lv_obj_create(s_authOverlay);
+    lv_obj_set_size(col, 480, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(col, 0, 0);
+    lv_obj_set_style_pad_all(col, 0, 0);
+    lv_obj_set_scrollable(col, false);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 14, 0);
+
+    lv_obj_t *title = lv_label_create(col);
+    lv_label_set_text(title, LV_SYMBOL_WIFI "  Sign in to Yoto");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(theme::kTextPrimary), 0);
+
+    lv_obj_t *inst = lv_label_create(col);
+    lv_label_set_text(inst, "Scan the QR code with your phone, or visit:");
+    lv_obj_set_style_text_font(inst, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(inst, lv_color_hex(theme::kTextMuted), 0);
+
+    lv_obj_t *urlLbl = lv_label_create(col);
+    lv_label_set_text(urlLbl, uri.c_str());
+    lv_obj_set_width(urlLbl, 480);
+    lv_label_set_long_mode(urlLbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(urlLbl, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(urlLbl, lv_color_hex(theme::kAccentBlue), 0);
+
+    lv_obj_t *inst2 = lv_label_create(col);
+    lv_label_set_text(inst2, "and enter code:");
+    lv_obj_set_style_text_font(inst2, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(inst2, lv_color_hex(theme::kTextMuted), 0);
+
+    lv_obj_t *codeLbl = lv_label_create(col);
+    lv_label_set_text(codeLbl, userCode.empty() ? "----" : userCode.c_str());
+    lv_obj_set_style_text_font(codeLbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(codeLbl, lv_color_hex(theme::kAccentGreen), 0);
+    lv_obj_set_style_text_letter_space(codeLbl, 8, 0);
+
+    lv_obj_t *wait = lv_label_create(col);
+    lv_label_set_text(wait, "Waiting for authorization...");
+    lv_obj_set_style_text_font(wait, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(wait, lv_color_hex(theme::kTextMuted), 0);
+}
+
+static void buildBootSplash(lv_obj_t *scr) {
+    s_bootSplash = lv_obj_create(scr);
+    lv_obj_set_size(s_bootSplash, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
+    lv_obj_align(s_bootSplash, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(s_bootSplash, lv_color_hex(theme::kBgCanvas), 0);
+    lv_obj_set_style_bg_opa(s_bootSplash, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_bootSplash, 0, 0);
+    lv_obj_set_style_radius(s_bootSplash, 0, 0);
+    lv_obj_set_scrollable(s_bootSplash, false);
+
+    lv_obj_t *brand = lv_label_create(s_bootSplash);
+    lv_label_set_text(brand, "yoto-touch");
+    lv_obj_set_style_text_font(brand, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(brand, lv_color_hex(theme::kAccentBlue), 0);
+    lv_obj_align(brand, LV_ALIGN_CENTER, 0, -68);
+
+    lv_obj_t *spinner = lv_spinner_create(s_bootSplash);
+    lv_obj_set_size(spinner, 56, 56);
+    lv_obj_align(spinner, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_arc_color(spinner, lv_color_hex(theme::kBgElevated), 0);
+    lv_obj_set_style_arc_color(spinner, lv_color_hex(theme::kAccentBlue), LV_PART_INDICATOR);
+
+    s_bootSplashLabel = lv_label_create(s_bootSplash);
+    lv_label_set_text(s_bootSplashLabel, "Waking up...");
+    lv_obj_set_style_text_font(s_bootSplashLabel, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_bootSplashLabel, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_align(s_bootSplashLabel, LV_ALIGN_CENTER, 0, 68);
+}
+
+void ui_play_card_now(const std::string &cardId) {
+    if (cardId.empty()) return;
+    app_state_remember_played(cardId);
+    g_app.nowPlayingId = cardId;
+    g_app.nowPlayingTitle = app_state_title_for_id(cardId);
+    g_app.isPlaying = true;
+    ui_grid_update_now_playing();
+    net_play_card(cardId);
+}
+
+static void blFadeExec(void *, int32_t v) {
+    board_backlight_set((uint32_t)v);
+}
+
+static void fadeBacklightTo(uint32_t target) {
+    uint32_t cur = board_backlight_get();
+    if (cur == target) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_exec_cb(&a, blFadeExec);
+    lv_anim_set_values(&a, (int32_t)cur, (int32_t)target);
+    lv_anim_set_duration(&a, 220);
+    lv_anim_start(&a);
+}
+
+static void tickIdleBacklight() {
+    uint64_t now = nowMs();
+    uint64_t last = board_touch_last_activity_ms();
+    uint64_t idle = (now > last) ? (now - last) : 0;
+
+    if (idle >= IDLE_OFF_MS) {
+        if (!board_screen_is_off()) {
+            board_screen_set_off(true);
+            s_screenDimmed = false;
+            board_backlight_set(0);
+        }
+    } else if (idle >= IDLE_DIM_MS) {
+        if (board_screen_is_off()) {
+            board_screen_set_off(false);
+        }
+        if (!s_screenDimmed) {
+            s_screenDimmed = true;
+            uint32_t dim = std::min((uint32_t)g_app.brightness, (uint32_t)BL_DIM_PERCENT);
+            fadeBacklightTo(dim);
+        }
+    } else {
+        if (board_screen_is_off() || s_screenDimmed) {
+            board_screen_set_off(false);
+            s_screenDimmed = false;
+            fadeBacklightTo(g_app.brightness);
+        }
+    }
+}
+
+static int nextPrefetchPage() {
+    int total = app_state_max_page();
+    auto pageNeedsCover = [&](int page) -> bool {
+        int start = page * PAGE_SIZE;
+        int end = std::min((int)g_app.visibleCardIdx.size(), start + PAGE_SIZE);
+        for (int i = start; i < end; i++) {
+            const CardMeta *c = app_state_visible_card(i);
+            if (!c || c->id.empty()) continue;
+            if (!cover_cache_has(c->id) && !cover_cache_is_no_cover(c->id)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (int d = 0; d <= 1; d++) {
+        int a = g_app.currentPage + d;
+        if (a >= 0 && a < total && pageNeedsCover(a)) return a;
+        if (d == 0) continue;
+        int b = g_app.currentPage - d;
+        if (b >= 0 && b < total && pageNeedsCover(b)) return b;
+    }
+    return -1;
+}
+
+static void uiPollTimerCb(lv_timer_t *) {
+    tickIdleBacklight();
+
+    // 1. Auth pairing overlay state
+    bool authActive = false;
+    std::string authCode, authUri;
+    if (net_get_auth_prompt(authActive, authCode, authUri)) {
+        ui_show_auth_overlay(authCode, authUri);
+    } else if (s_authOverlay) {
+        ui_hide_auth_overlay();
+    }
+
+    // 2. Status updates
+    std::string status;
+    if (net_pop_status(status)) {
+        ui_set_boot_splash_text(status.c_str());
+        ui_grid_set_status(status.c_str());
+    }
+
+    // 3. Library manifest sync result
+    bool manifestOk = false;
+    std::vector<CardMeta> newCards;
+    if (net_pop_manifest(manifestOk, newCards)) {
+        if (manifestOk && !newCards.empty()) {
+            app_state_replace_library(std::move(newCards));
+            int targetPage = g_app.restorePage;
+            g_app.restorePage = 0;
+            ui_grid_apply_view(targetPage);
+            ui_grid_set_status("Ready");
+            s_cacheFillIndex = 0;
+            s_cacheFillInFlight = false;
+        } else {
+            ui_grid_set_status(g_app.libraryCards.empty() ? "Sync failed" : "Offline cache");
+        }
+        ui_hide_boot_splash();
+    }
+
+    // 4. Page cover batch finished
+    int readyPage = -1;
+    if (net_pop_page_ready(readyPage)) {
+        ui_grid_on_page_covers_ready(readyPage);
+    }
+
+    // 5. Card detail metadata / 320px cover
+    std::string detailId;
+    YotoCardDetail detail;
+    if (net_pop_detail(detailId, detail)) {
+        ui_detail_on_metadata(detailId, detail);
+    }
+
+    std::string detailCoverId;
+    uint8_t *detailPixels = nullptr;
+    bool detailCoverOk = false;
+    if (net_pop_detail_cover(detailCoverId, detailPixels, detailCoverOk)) {
+        ui_detail_on_cover(detailCoverId, detailPixels, detailCoverOk);
+    }
+
+    // 6. Player devices & state
+    bool devsOk = false;
+    std::vector<YotoDevice> devs;
+    if (net_pop_devices(devsOk, devs) && devsOk) {
+        ui_modals_on_devices(devs);
+        ui_grid_update_now_playing();
+    }
+
+    bool stOk = false;
+    YotoDeviceState devState;
+    if (net_pop_device_state(stOk, devState) && stOk) {
+        if (devState.maxKnown) g_app.maxVolumeLimit = devState.maxVolumeLimit;
+        g_app.maxVolumeKnown = devState.maxKnown;
+        if (devState.currentVolume >= 0) {
+            g_app.volume = std::max(0, std::min(g_app.maxVolumeLimit, devState.currentVolume));
+        }
+        g_app.batteryLevel = devState.batteryLevel;
+        g_app.deviceOnline = devState.online;
+        if (!devState.activeCardId.empty()) {
+            g_app.nowPlayingId = devState.activeCardId;
+            g_app.nowPlayingTitle = app_state_title_for_id(devState.activeCardId);
+        }
+        if (devState.playbackStatus == "playing") g_app.isPlaying = true;
+        else if (devState.playbackStatus == "paused" || devState.playbackStatus == "stopped") {
+            g_app.isPlaying = false;
+        }
+        ui_modals_on_device_state(devState);
+        ui_grid_update_now_playing();
+    }
+
+    // 7. Background SD cache-fill completion
+    int fillIdx = -1;
+    bool fillSaved = false;
+    if (net_pop_cache_fill(fillIdx, fillSaved)) {
+        s_cacheFillInFlight = false;
+        s_cacheFillIndex = fillIdx + 1;
+        if (fillSaved && !ui_grid_is_loading()) {
+            ui_grid_set_status("Caching covers...");
+        }
+    }
+
+    // 8. Background page prefetch (current ± 1 page)
+    uint32_t now = (uint32_t)nowMs();
+    if (!g_app.libraryCards.empty() && !ui_grid_is_loading() && !ui_grid_has_pending_page() &&
+        (now - s_lastPrefetchMs > 250)) {
+        s_lastPrefetchMs = now;
+        int p = nextPrefetchPage();
+        if (p >= 0) {
+            net_fetch_page(p);
+        }
+    }
+
+    // 9. Gentle background SD cover cache warm-up for offline browsing
+    if (!g_app.libraryCards.empty() && board_wifi_connected() && sdcache::ready() &&
+        !ui_grid_is_loading() && !ui_grid_has_pending_page() && !s_cacheFillInFlight &&
+        s_cacheFillIndex < (int)g_app.libraryCards.size() &&
+        (now - s_lastCacheFillMs > 1200)) {
+        s_lastCacheFillMs = now;
+        for (int attempts = 0; attempts < (int)g_app.libraryCards.size(); attempts++) {
+            int idx = (s_cacheFillIndex + attempts) % (int)g_app.libraryCards.size();
+            const CardMeta &c = g_app.libraryCards[idx];
+            if (!c.id.empty() && !c.coverUrl.empty() && !sdcache::hasCover(c.id)) {
+                s_cacheFillIndex = idx;
+                s_cacheFillInFlight = true;
+                net_fill_cover(idx);
+                break;
+            }
+            if (attempts + 1 == (int)g_app.libraryCards.size()) {
+                s_cacheFillIndex = (int)g_app.libraryCards.size();
+            }
+        }
+    }
+}
+
+void ui_init() {
+    lvgl_port_lock(0);
+
+    lv_obj_t *scr = lv_screen_active();
+    ui_grid_create(scr);
+    buildBootSplash(scr);
+
+    // If SD already holds a cached library manifest, display it immediately so
+    // kids can browse & tap offline right away while cloud sync runs in Core 0.
+    std::string sig;
+    std::vector<CardMeta> cachedCards;
+    if (sdcache::loadManifest(sig, cachedCards) && !cachedCards.empty()) {
+        app_state_replace_library(std::move(cachedCards));
+        int targetPage = g_app.restorePage;
+        g_app.restorePage = 0;
+        ui_grid_apply_view(targetPage);
+        ui_grid_set_status("Loading...");
+        ui_hide_boot_splash();
+        ESP_LOGI(TAG, "loaded %u cards from SD manifest immediately",
+                 (unsigned)g_app.libraryCards.size());
+    }
+
+    lv_timer_create(uiPollTimerCb, 30, nullptr);
+    lvgl_port_unlock();
+}

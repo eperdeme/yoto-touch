@@ -1,5 +1,5 @@
 // board_display.c — EK79007 MIPI-DSI panel + LVGL port bring-up.
-// Init sequence copied from the Elecrow BSP (Lesson07 bsp_illuminate.c):
+// Init sequence based on the Elecrow BSP (Lesson07 bsp_illuminate.c):
 // LDO ch3=2500mV (MIPI PHY) + ch4=3300mV, DSI 2 lanes @900Mbps, DPI 51MHz
 // RGB565, then esp_lvgl_port with double-buffer in PSRAM.
 #include "board.h"
@@ -21,6 +21,7 @@ static esp_lcd_panel_handle_t s_panel = NULL;
 static esp_lcd_dsi_bus_handle_t s_dsi_bus = NULL;
 static esp_lcd_panel_io_handle_t s_dbi_io = NULL;
 static lv_display_t *s_disp = NULL;
+static uint32_t s_brightness = 0;
 
 static esp_err_t blight_init(void) {
     const gpio_config_t gpio_cfg = {
@@ -55,11 +56,16 @@ static esp_err_t blight_init(void) {
 
 esp_err_t board_backlight_set(uint32_t brightness) {
     if (brightness > 100) brightness = 100;
+    s_brightness = brightness;
     // Elecrow's duty curve: 11-bit timer, usable range starts ~200.
     uint32_t duty = brightness ? (brightness * 18 + 200) : 0;
     esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
     if (err != ESP_OK) return err;
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+uint32_t board_backlight_get(void) {
+    return s_brightness;
 }
 
 static esp_err_t panel_init(void) {
@@ -125,18 +131,20 @@ static esp_err_t panel_init(void) {
 static esp_err_t lvgl_init(void) {
     const lvgl_port_cfg_t lvgl_cfg = {
         .task_priority = configMAX_PRIORITIES - 4,
-        .task_stack = 16384,
+        .task_stack = 24576,
         .task_affinity = 1,        // UI on core 1; net task lives on core 0
         .task_max_sleep_ms = 10,
         .timer_period_ms = 5,
     };
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl port");
 
+    // buffer_size is in PIXELS (not bytes). Full-screen double-buffered in
+    // 32MB PSRAM gives tear-free dirty-rect DMA2D copies.
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = s_dbi_io,
         .panel_handle = s_panel,
         .control_handle = s_panel,
-        .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
+        .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES,
         .double_buffer = true,
         .hres = BOARD_LCD_H_RES,
         .vres = BOARD_LCD_V_RES,

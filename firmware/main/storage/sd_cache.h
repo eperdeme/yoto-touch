@@ -1,7 +1,8 @@
 // Persistent cover + manifest cache backed by the on-board microSD.
 //
 // All paths live under /sdcard/yoto/:
-//   covers240/<cardId>.565   raw 240x240 RGB565 (115,200 bytes)
+//   covers160/<cardId>.565   raw 160x160 RGB565 (51,200 bytes)
+//   covers320/<cardId>.565   raw 320x320 RGB565 (204,800 bytes)
 //   details/<cardId>.json    rich card-detail JSON sidecars
 //   manifest.bin             versioned binary library metadata (v8)
 //
@@ -32,10 +33,15 @@ namespace sdcache {
 bool begin();   // ensure /sdcard/yoto dirs exist; safe to call repeatedly
 bool ready();
 
-// Covers (RGB565, fixed-size THUMB_BYTES).
+// Grid covers (RGB565, THUMB_BYTES = 160x160x2).
 bool loadCover(const std::string &id, uint8_t *buf, size_t buf_bytes);
 bool saveCover(const std::string &id, const uint8_t *buf, size_t buf_bytes);
 bool hasCover(const std::string &id);
+
+// Detail covers (RGB565, DETAIL_COVER_BYTES = 320x320x2).
+bool loadDetailCover(const std::string &id, uint8_t *buf, size_t buf_bytes);
+bool saveDetailCover(const std::string &id, const uint8_t *buf, size_t buf_bytes);
+bool hasDetailCover(const std::string &id);
 
 // Rich card detail JSON sidecars from /card/family/library.
 bool loadDetailJson(const std::string &id, std::string &outJson);
@@ -49,7 +55,10 @@ bool loadManifest(std::string &outSignature, std::vector<CardMeta> &outCards);
 
 struct Stats {
     uint32_t coverCount = 0;
+    uint32_t detailCoverCount = 0;
     uint64_t coverBytes = 0;
+    uint64_t totalMB = 0;
+    uint64_t freeMB = 0;
     bool manifestPresent = false;
 };
 bool stats(Stats &out);

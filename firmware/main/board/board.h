@@ -4,6 +4,7 @@
 // (example/V1.2/idf-code, Lessons 05/07/08/17).
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -35,17 +36,30 @@ esp_err_t board_display_init(void);
 
 // Backlight brightness 0..100 (0 = off). Safe before/after display init.
 esp_err_t board_backlight_set(uint32_t brightness);
+uint32_t board_backlight_get(void);
 
 // GT911 touch; requires board_display_init() first (registers LVGL indev).
 esp_err_t board_touch_init(void);
 
+// Activity / idle-wake tracking (thread-safe). When screen_is_off is true,
+// the next touch wakes activity without passing the press through to LVGL
+// widgets until the finger is released.
+uint64_t board_touch_last_activity_ms(void);
+void board_touch_note_activity(void);
+bool board_screen_is_off(void);
+void board_screen_set_off(bool off);
+
 // Mount the microSD at /sdcard. Returns ESP_OK if mounted.
 esp_err_t board_sd_mount(void);
 bool board_sd_mounted(void);
+bool board_sd_space(uint64_t *total_mb, uint64_t *free_mb);
 
-// WiFi station over ESP-Hosted (C6). Blocks until got-IP or timeout.
+// WiFi station over ESP-Hosted (C6). Blocks until initial got-IP or timeout,
+// and keeps reconnecting automatically in the background afterwards.
 esp_err_t board_wifi_connect(const char *ssid, const char *password, int timeout_ms);
 bool board_wifi_connected(void);
+void board_wifi_ip(char *buf, size_t len);
+int board_wifi_rssi(void);
 
 // SNTP: begins time sync (non-blocking). time() becomes valid once synced.
 void board_sntp_start(void);

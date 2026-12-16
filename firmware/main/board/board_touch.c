@@ -3,10 +3,12 @@
 // at 0x5D or 0x14 depending on INT level at reset, so probe both.
 #include "board.h"
 
+#include <stdatomic.h>
 #include "driver/i2c_master.h"
 #include "esp_lcd_touch_gt911.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lvgl_port.h"
+#include "esp_timer.h"
 #include "esp_check.h"
 #include "esp_log.h"
 
@@ -15,8 +17,59 @@ static const char *TAG = "board_touch";
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static esp_lcd_touch_handle_t s_tp = NULL;
 static esp_lcd_panel_io_handle_t s_tp_io = NULL;
+static lv_indev_read_cb_t s_orig_read_cb = NULL;
+
+static atomic_uint_fast64_t s_last_activity_ms = 0;
+static atomic_bool s_screen_off = false;
+static bool s_swallow_until_release = false;
+
+static uint64_t now_ms(void) {
+    return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+uint64_t board_touch_last_activity_ms(void) {
+    return (uint64_t)atomic_load(&s_last_activity_ms);
+}
+
+void board_touch_note_activity(void) {
+    atomic_store(&s_last_activity_ms, now_ms());
+}
+
+bool board_screen_is_off(void) {
+    return atomic_load(&s_screen_off);
+}
+
+void board_screen_set_off(bool off) {
+    atomic_store(&s_screen_off, off);
+}
+
+// Wrap esp_lvgl_port's touch read callback so we can record interaction time
+// and swallow the wake tap when the backlight is off (prevents kids from
+// accidentally launching a card on a dark screen).
+static void touch_read_wrapper(lv_indev_t *indev, lv_indev_data_t *data) {
+    if (s_orig_read_cb) {
+        s_orig_read_cb(indev, data);
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    if (data->state == LV_INDEV_STATE_PRESSED) {
+        atomic_store(&s_last_activity_ms, now_ms());
+        if (atomic_load(&s_screen_off)) {
+            s_swallow_until_release = true;
+        }
+        if (s_swallow_until_release) {
+            data->state = LV_INDEV_STATE_RELEASED;
+        }
+    } else {
+        s_swallow_until_release = false;
+    }
+}
 
 esp_err_t board_touch_init(void) {
+    atomic_store(&s_last_activity_ms, now_ms());
+
     i2c_master_bus_config_t bus_cfg = {
         .i2c_port = 0,
         .sda_io_num = BOARD_TOUCH_GPIO_SDA,
@@ -58,10 +111,17 @@ esp_err_t board_touch_init(void) {
         .disp = lv_display_get_default(),
         .handle = s_tp,
     };
-    if (!lvgl_port_add_touch(&touch_cfg)) {
+    lv_indev_t *indev = lvgl_port_add_touch(&touch_cfg);
+    if (!indev) {
         ESP_LOGE(TAG, "lvgl_port_add_touch failed");
         return ESP_FAIL;
     }
+
+    lvgl_port_lock(0);
+    s_orig_read_cb = lv_indev_get_read_cb(indev);
+    lv_indev_set_read_cb(indev, touch_read_wrapper);
+    lvgl_port_unlock();
+
     ESP_LOGI(TAG, "GT911 ready");
     return ESP_OK;
 }

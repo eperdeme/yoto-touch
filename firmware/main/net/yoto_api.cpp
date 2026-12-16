@@ -1,16 +1,15 @@
 // yoto_api.cpp — Direct Yoto cloud API client, ESP-IDF port.
 // All functions are blocking; call from the net task only.
 //
-// Ported from the S3/Arduino implementation. The token-refresh state machine
-// is preserved exactly: only an explicit OAuth rejection clears stored tokens;
-// network/5xx errors retry with backoff and KEEP the token (rotating refresh
-// tokens — losing one to a transient error forces a family-wide re-login).
+// Token-refresh state machine: only an explicit OAuth rejection clears stored
+// tokens; network/5xx errors retry with backoff and KEEP the token (Yoto uses
+// rotating refresh tokens — losing one to a transient error forces re-login).
 #include "yoto_api.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <ctime>
-#include <algorithm>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -18,6 +17,7 @@
 #include "nvs.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include <ArduinoJson.h>
 #include <pngle.h>
@@ -25,6 +25,7 @@
 #include "http_util.h"
 #include "storage/sd_cache.h"
 #include "app/config.h"
+#include "app/psram.h"
 #include "secrets.h"
 
 #ifndef YOTO_CLIENT_ID
@@ -33,8 +34,8 @@
 
 static const char *TAG = "yoto";
 
-static const char *AUTH_BASE = "https://login.yotoplay.com";
-static const char *API_BASE  = "https://api.yotoplay.com";
+static const char *AUTH_BASE     = "https://login.yotoplay.com";
+static const char *API_BASE      = "https://api.yotoplay.com";
 static const char *YOTO_AUDIENCE = "https://api.yotoplay.com";
 
 // Only scopes defined on the Yoto dev portal.
@@ -55,8 +56,11 @@ class PsramJsonAllocator : public ArduinoJson::Allocator {
 };
 static PsramJsonAllocator s_jsonAllocator;
 
-static bool contains(const std::string &hay, const char *needle) {
-    return hay.find(needle) != std::string::npos;
+static size_t s_lastLibraryBodyBytes = 0;
+static size_t s_lastDetailJsonBytes  = 0;
+
+static bool contains(const PsramString &hay, const char *needle) {
+    return hay.find(needle) != PsramString::npos;
 }
 
 static void toLowerInPlace(std::string &s) {
@@ -91,12 +95,20 @@ static std::string jsonString(JsonVariantConst v) {
     return "";
 }
 
-// ---------- token storage (NVS) ----------
+static int jsonPercent(JsonVariantConst v, int fallback) {
+    if (v.isNull()) return fallback;
+    if (v.is<int>()) return std::max(0, std::min(100, v.as<int>()));
+    if (v.is<float>()) return std::max(0, std::min(100, (int)v.as<float>()));
+    return fallback;
+}
+
+// ---------- token & device storage (NVS) ----------
 
 static std::string s_accessToken;
 static std::string s_refreshToken;
 static uint32_t s_tokenExpiresAt = 0;   // absolute epoch seconds, 0 = unknown
 static std::string s_deviceId;
+static std::string s_deviceName;
 static SemaphoreHandle_t s_authMtx = nullptr;
 
 static void lockAuth()   { if (s_authMtx) xSemaphoreTake(s_authMtx, portMAX_DELAY); }
@@ -106,6 +118,10 @@ static void unlockAuth() { if (s_authMtx) xSemaphoreGive(s_authMtx); }
 static const time_t CLOCK_VALID_THRESHOLD = 1700000000;  // 2023-11-14
 static time_t nowEpoch() { return time(nullptr); }
 static bool clockValid() { return nowEpoch() > CLOCK_VALID_THRESHOLD; }
+
+static uint64_t uptimeMs() {
+    return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
 
 static const char *kNvsNamespace = "yoto_auth";
 
@@ -125,6 +141,7 @@ static void saveTokens() {
     nvs_set_str(h, "refresh", s_refreshToken.c_str());
     nvs_set_u32(h, "expires", s_tokenExpiresAt);
     nvs_set_str(h, "device", s_deviceId.c_str());
+    nvs_set_str(h, "dev_name", s_deviceName.c_str());
     nvs_commit(h);
     nvs_close(h);
 }
@@ -134,10 +151,9 @@ static void loadTokens() {
     if (nvs_open(kNvsNamespace, NVS_READONLY, &h) != ESP_OK) return;
     s_accessToken = nvsGetStr(h, "access");
     s_refreshToken = nvsGetStr(h, "refresh");
-    // Restore the persisted absolute expiry; avoids a needless token rotation
-    // on every boot.
     if (nvs_get_u32(h, "expires", &s_tokenExpiresAt) != ESP_OK) s_tokenExpiresAt = 0;
     s_deviceId = nvsGetStr(h, "device");
+    s_deviceName = nvsGetStr(h, "dev_name");
     nvs_close(h);
 }
 
@@ -146,6 +162,7 @@ static void clearTokensUnlocked() {
     s_refreshToken.clear();
     s_tokenExpiresAt = 0;
     s_deviceId.clear();
+    s_deviceName.clear();
     nvs_handle_t h;
     if (nvs_open(kNvsNamespace, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_all(h);
@@ -198,7 +215,9 @@ DeviceCodeResult yotoStartDeviceFlow() {
     }
 
     JsonDocument doc(&s_jsonAllocator);
-    if (deserializeJson(doc, resp.body) != DeserializationError::Ok) return res;
+    if (deserializeJson(doc, resp.body.c_str(), resp.body.size()) != DeserializationError::Ok) {
+        return res;
+    }
 
     res.deviceCode = jsonString(doc["device_code"]);
     res.userCode = jsonString(doc["user_code"]);
@@ -222,7 +241,9 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
 
     if (resp.status == 200) {
         JsonDocument doc(&s_jsonAllocator);
-        if (deserializeJson(doc, resp.body) != DeserializationError::Ok) return "error";
+        if (deserializeJson(doc, resp.body.c_str(), resp.body.size()) != DeserializationError::Ok) {
+            return "error";
+        }
         lockAuth();
         s_accessToken = jsonString(doc["access_token"]);
         std::string newRefresh = jsonString(doc["refresh_token"]);
@@ -235,9 +256,9 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
         return "authorized";
     }
 
-    if (resp.status == 403) {
+    if (resp.status == 403 || resp.status == 400) {
         JsonDocument doc(&s_jsonAllocator);
-        if (deserializeJson(doc, resp.body) == DeserializationError::Ok) {
+        if (deserializeJson(doc, resp.body.c_str(), resp.body.size()) == DeserializationError::Ok) {
             std::string err = jsonString(doc["error"]);
             if (err == "authorization_pending" || err == "slow_down") return "pending";
             if (err == "expired_token") return "expired";
@@ -250,13 +271,8 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
 
 // ---------- Token refresh ----------
 
-// Outcome of a single refresh POST. The distinction matters: a dropped/timed-out
-// response (NetworkError) must NOT clear the stored refresh token, otherwise a
-// transient TLS hiccup permanently breaks the rotating-token chain and forces a
-// re-login. Only an explicit auth rejection means the token is truly dead.
 enum class RefreshResult { Success, NetworkError, AuthRejected, OtherError };
 
-// Performs one refresh attempt. Caller must hold the auth lock.
 static RefreshResult refreshAttempt() {
     std::string body = "grant_type=refresh_token"
                        "&client_id=" + std::string(YOTO_CLIENT_ID) +
@@ -264,9 +280,6 @@ static RefreshResult refreshAttempt() {
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");
 
-    // status < 0 means the request never completed (timeout, connection reset,
-    // TLS failure). The server may or may not have rotated the token; treat as
-    // transient and keep what we have.
     if (resp.status < 0) {
         ESP_LOGW(TAG, "refresh network error");
         return RefreshResult::NetworkError;
@@ -274,14 +287,13 @@ static RefreshResult refreshAttempt() {
 
     if (resp.status == 200) {
         JsonDocument doc(&s_jsonAllocator);
-        if (deserializeJson(doc, resp.body) != DeserializationError::Ok) {
+        if (deserializeJson(doc, resp.body.c_str(), resp.body.size()) != DeserializationError::Ok) {
             ESP_LOGW(TAG, "refresh 200 but JSON parse failed");
             return RefreshResult::OtherError;
         }
         std::string newAccess = jsonString(doc["access_token"]);
         if (newAccess.empty()) return RefreshResult::OtherError;
         s_accessToken = newAccess;
-        // Yoto (Auth0) rotates refresh tokens: persist the new one immediately.
         std::string newRefresh = jsonString(doc["refresh_token"]);
         if (!newRefresh.empty()) s_refreshToken = newRefresh;
         int expiresIn = doc["expires_in"] | 3600;
@@ -291,8 +303,6 @@ static RefreshResult refreshAttempt() {
         return RefreshResult::Success;
     }
 
-    // A 4xx with an explicit OAuth auth error means the refresh token is dead.
-    // Anything else (5xx, unexpected body) is treated as transient.
     bool authRejected = (resp.status == 400 || resp.status == 401 || resp.status == 403) &&
                         (contains(resp.body, "invalid_grant") ||
                          contains(resp.body, "unauthorized_client") ||
@@ -304,9 +314,6 @@ static RefreshResult refreshAttempt() {
 static bool refreshTokenUnlocked() {
     if (s_refreshToken.empty()) return false;
 
-    // Retry transient failures. Auth0 honours a small reuse-leeway window after
-    // a rotation, so an immediate retry with the same token often succeeds even
-    // if the previous response was lost in flight.
     const int kMaxAttempts = 3;
     for (int attempt = 1; attempt <= kMaxAttempts; attempt++) {
         RefreshResult r = refreshAttempt();
@@ -321,8 +328,6 @@ static bool refreshTokenUnlocked() {
             vTaskDelay(pdMS_TO_TICKS(1000UL * attempt));
         }
     }
-    // Exhausted retries on a transient error: keep the token so a later attempt
-    // or a reboot can recover. Never clear here.
     ESP_LOGW(TAG, "refresh failed after retries; keeping token for later");
     return false;
 }
@@ -337,10 +342,6 @@ static bool forceRefreshToken() {
 bool yotoEnsureToken() {
     lockAuth();
     bool ok = true;
-    // Refresh proactively only when we have no access token, or when the clock
-    // is trustworthy and the token has actually expired. When the clock hasn't
-    // synced yet we rely on the 401/403 retry path in apiGet/apiPost rather
-    // than rotating the refresh token on every boot.
     bool needRefresh = s_accessToken.empty();
     if (!needRefresh && clockValid() && s_tokenExpiresAt != 0 &&
         (uint32_t)nowEpoch() >= s_tokenExpiresAt) {
@@ -361,16 +362,11 @@ static HttpHeaders authHeaders() {
     return {{"Authorization", "Bearer " + accessTokenSnapshot()}};
 }
 
-static std::string apiGet(const std::string &path, int timeoutMs = 15000) {
+static PsramString apiGet(const std::string &path, int timeoutMs = 15000) {
     if (!yotoEnsureToken()) return "";
-
-    ESP_LOGI(TAG, "apiGet %s internal_free=%u", path.c_str(),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     HttpResponse resp = httpGet(std::string(API_BASE) + path, authHeaders(), timeoutMs);
     if (resp.status == 401 || resp.status == 403) {
-        // Token might be stale; try refresh once. Yoto sometimes reports an
-        // expired/invalid bearer as 403 instead of 401.
         if (forceRefreshToken()) {
             resp = httpGet(std::string(API_BASE) + path, authHeaders(), timeoutMs);
         }
@@ -380,6 +376,22 @@ static std::string apiGet(const std::string &path, int timeoutMs = 15000) {
         return "";
     }
     return std::move(resp.body);
+}
+
+// Optional probe GET: never triggers token rotation on 403/404 so probing
+// scope-gated endpoints can never burn a rotating refresh token.
+static int apiGetOptional(const std::string &path, PsramString &outBody, int timeoutMs = 10000) {
+    outBody.clear();
+    if (!yotoEnsureToken()) return -1;
+
+    HttpResponse resp = httpGet(std::string(API_BASE) + path, authHeaders(), timeoutMs);
+    if (resp.status == 401 && forceRefreshToken()) {
+        resp = httpGet(std::string(API_BASE) + path, authHeaders(), timeoutMs);
+    }
+    if (resp.status == 200) {
+        outBody = std::move(resp.body);
+    }
+    return resp.status;
 }
 
 static bool apiPost(const std::string &path, const std::string &jsonBody = "{}") {
@@ -402,12 +414,19 @@ static bool apiPost(const std::string &path, const std::string &jsonBody = "{}")
 
 // ---------- Devices ----------
 
+static int s_cachedMaxVolumeLimit = 100;
+static bool s_cachedMaxVolumeKnown = false;
+static uint64_t s_volumeLimitFetchedMs = 0;
+static const uint64_t kVolumeLimitTtlMs = 5ULL * 60ULL * 1000ULL;
+static bool s_configEndpointSupported = true;
+static bool s_statusEndpointSupported = true;
+
 bool yotoListDevices(std::vector<YotoDevice> &out) {
-    std::string body = apiGet("/device-v2/devices/mine");
+    PsramString body = apiGet("/device-v2/devices/mine");
     if (body.empty()) return false;
 
     JsonDocument doc(&s_jsonAllocator);
-    if (deserializeJson(doc, body) != DeserializationError::Ok) return false;
+    if (deserializeJson(doc, body.c_str(), body.size()) != DeserializationError::Ok) return false;
 
     JsonArrayConst devices = doc["devices"].as<JsonArrayConst>();
     out.clear();
@@ -415,9 +434,38 @@ bool yotoListDevices(std::vector<YotoDevice> &out) {
         YotoDevice dev;
         dev.deviceId = jsonString(d["deviceId"]);
         dev.name = jsonString(d["name"]);
-        if (dev.name.empty()) dev.name = "Player";
+        if (dev.name.empty()) dev.name = "Yoto Player";
         dev.online = d["online"] | false;
-        out.push_back(std::move(dev));
+        if (!dev.deviceId.empty()) out.push_back(std::move(dev));
+    }
+
+    // If no device is currently selected, pick the first online one (or devs[0]).
+    if (!out.empty()) {
+        lockAuth();
+        bool needSelect = s_deviceId.empty();
+        if (!needSelect) {
+            bool found = false;
+            for (const auto &d : out) {
+                if (d.deviceId == s_deviceId) {
+                    s_deviceName = d.name;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) needSelect = true;
+        }
+        if (needSelect) {
+            const YotoDevice *pick = &out[0];
+            for (const auto &d : out) {
+                if (d.online) { pick = &d; break; }
+            }
+            s_deviceId = pick->deviceId;
+            s_deviceName = pick->name;
+            saveTokens();
+            ESP_LOGI(TAG, "auto-selected device: %s (%s)",
+                     s_deviceId.c_str(), s_deviceName.c_str());
+        }
+        unlockAuth();
     }
     return true;
 }
@@ -430,26 +478,120 @@ std::string yotoGetDeviceId() {
 
     std::vector<YotoDevice> devs;
     if (!yotoListDevices(devs) || devs.empty()) return "";
-    std::string selected = devs[0].deviceId;
     lockAuth();
-    s_deviceId = selected;
-    saveTokens();
+    cached = s_deviceId;
     unlockAuth();
-    ESP_LOGI(TAG, "auto-selected device: %s (%s)", selected.c_str(), devs[0].name.c_str());
-    return selected;
+    return cached;
+}
+
+std::string yotoGetDeviceName() {
+    lockAuth();
+    std::string name = s_deviceName;
+    unlockAuth();
+    return name;
+}
+
+void yotoSetDevice(const std::string &deviceId, const std::string &name) {
+    lockAuth();
+    if (s_deviceId != deviceId || s_deviceName != name) {
+        s_deviceId = deviceId;
+        s_deviceName = name;
+        saveTokens();
+        s_cachedMaxVolumeKnown = false;
+        s_cachedMaxVolumeLimit = 100;
+        s_volumeLimitFetchedMs = 0;
+        s_configEndpointSupported = true;
+        s_statusEndpointSupported = true;
+    }
+    unlockAuth();
+    ESP_LOGI(TAG, "selected device: %s (%s)", deviceId.c_str(), name.c_str());
+}
+
+bool yotoFetchDeviceState(YotoDeviceState &out) {
+    out = YotoDeviceState();
+    std::string did = yotoGetDeviceId();
+    if (did.empty()) return false;
+
+    int dayLimit = -1;
+    int nightLimit = -1;
+    int currentVolume = -1;
+    int dayMode = -1;
+    bool gotAny = false;
+
+    if (s_configEndpointSupported) {
+        PsramString cfgBody;
+        int st = apiGetOptional("/device-v2/" + did + "/config", cfgBody);
+        if (st == 200 && !cfgBody.empty()) {
+            JsonDocument doc(&s_jsonAllocator);
+            if (deserializeJson(doc, cfgBody.c_str(), cfgBody.size()) == DeserializationError::Ok) {
+                JsonObjectConst config = doc["config"].as<JsonObjectConst>();
+                if (config.isNull()) config = doc.as<JsonObjectConst>();
+                dayLimit = jsonPercent(config["maxVolumeLimit"], -1);
+                nightLimit = jsonPercent(config["nightMaxVolumeLimit"], -1);
+                currentVolume = jsonPercent(config["volumeLevel"], currentVolume);
+                gotAny = gotAny || dayLimit >= 0 || nightLimit >= 0 || currentVolume >= 0;
+            }
+        } else if (st == 403 || st == 404) {
+            ESP_LOGI(TAG, "/device-v2/.../config not available (%d), disabling", st);
+            s_configEndpointSupported = false;
+        }
+    }
+
+    if (s_statusEndpointSupported) {
+        PsramString stBody;
+        int st = apiGetOptional("/device-v2/" + did + "/status", stBody);
+        if (st == 200 && !stBody.empty()) {
+            JsonDocument doc(&s_jsonAllocator);
+            if (deserializeJson(doc, stBody.c_str(), stBody.size()) == DeserializationError::Ok) {
+                JsonObjectConst root = doc.as<JsonObjectConst>();
+                JsonObjectConst status = root["status"].as<JsonObjectConst>();
+                if (status.isNull()) status = root;
+
+                dayMode = jsonPercent(status["dayMode"], -1);
+                currentVolume = jsonPercent(status["userVolumePercentage"], currentVolume);
+                currentVolume = jsonPercent(status["systemVolumePercentage"], currentVolume);
+                out.batteryLevel = jsonPercent(status["batteryLevelPercentage"],
+                                               jsonPercent(status["batteryLevel"], -1));
+                if (!status["isOnline"].isNull()) out.online = status["isOnline"] | true;
+                else if (!status["online"].isNull()) out.online = status["online"] | true;
+
+                std::string active = jsonString(status["activeCard"]);
+                if (active.empty()) active = jsonString(status["cardId"]);
+                if (active != "none") out.activeCardId = active;
+                out.playbackStatus = jsonString(status["playbackStatus"]);
+                gotAny = true;
+            }
+        } else if (st == 403 || st == 404) {
+            ESP_LOGI(TAG, "/device-v2/.../status not available (%d), disabling", st);
+            s_statusEndpointSupported = false;
+        }
+    }
+
+    int selectedLimit = -1;
+    if (dayMode == 0 && nightLimit >= 0) selectedLimit = nightLimit;
+    else if (dayLimit >= 0) selectedLimit = dayLimit;
+    else if (nightLimit >= 0) selectedLimit = nightLimit;
+
+    if (selectedLimit >= 0) {
+        out.maxVolumeLimit = selectedLimit;
+        out.maxKnown = true;
+        s_cachedMaxVolumeLimit = selectedLimit;
+        s_cachedMaxVolumeKnown = true;
+        s_volumeLimitFetchedMs = uptimeMs();
+    }
+    out.currentVolume = currentVolume;
+    out.dayMode = dayMode;
+    return gotAny;
 }
 
 // ---------- Library ----------
 
-// PSRAM-backed growable body buffer for the multi-hundred-KB library JSON.
 using LibraryBody = PsramString;
 
 static bool fetchLibraryPath(const char *path, LibraryBody &body) {
     body.clear();
     if (!yotoEnsureToken()) return false;
 
-    // httpGet collects into std::string (internal-heap leaning); for the large
-    // library body we copy into PSRAM-backed storage right away.
     HttpResponse resp = httpGet(std::string(API_BASE) + path, authHeaders(), 30000);
     if (resp.status == 401 || resp.status == 403) {
         ESP_LOGW(TAG, "library GET %s -> %d, refreshing token", path, resp.status);
@@ -460,7 +602,8 @@ static bool fetchLibraryPath(const char *path, LibraryBody &body) {
         ESP_LOGW(TAG, "library GET %s -> %d", path, resp.status);
         return false;
     }
-    body.assign(resp.body.data(), resp.body.size());
+    body = std::move(resp.body);
+    s_lastLibraryBodyBytes = body.size();
     ESP_LOGI(TAG, "library %s body: %u bytes", path, (unsigned)body.size());
     return true;
 }
@@ -656,16 +799,16 @@ static JsonObjectConst nestedObject(JsonObjectConst outer, const char *name) {
 
 static std::string coverUrlFrom(JsonObjectConst card, JsonObjectConst meta) {
     JsonObjectConst cover = nestedObject(meta, "cover");
-    std::string url = firstString(cover, card, "imageS", "imageL", "image");
+    std::string url = firstString(cover, card, "imageL", "imageS", "image");
     if (!url.empty()) return url;
     url = firstString(cover, card, "imageUrl", "coverUrl", "coverImage");
     if (!url.empty()) return url;
     JsonObjectConst cardCover = nestedObject(card, "cover");
-    url = firstString(cardCover, meta, "imageS", "imageL", "image");
+    url = firstString(cardCover, meta, "imageL", "imageS", "image");
     if (!url.empty()) return url;
     JsonObjectConst content = nestedObject(card, "content");
     JsonObjectConst contentCover = nestedObject(content, "cover");
-    return firstString(contentCover, content, "imageS", "imageL", "image");
+    return firstString(contentCover, content, "imageL", "imageS", "image");
 }
 
 static JsonObjectConst cardContentObject(JsonObjectConst outer) {
@@ -684,18 +827,17 @@ static std::string languageFrom(JsonObjectConst meta, JsonObjectConst card) {
     return "";
 }
 
-struct SeriesInfo {
+struct SeriesInfoParsed {
     std::string series;
     int sequenceNumber = -1;
 };
 
-static SeriesInfo parseSeries(JsonObjectConst meta) {
-    SeriesInfo out;
+static SeriesInfoParsed parseSeries(JsonObjectConst meta) {
+    SeriesInfoParsed out;
     std::string note = jsonString(meta["note"]);
     size_t hashPos = note.rfind('#');
     if (hashPos != std::string::npos && hashPos > 0) {
         out.series = note.substr(0, hashPos);
-        // trim
         while (!out.series.empty() && out.series.back() == ' ') out.series.pop_back();
         size_t start = out.series.find_first_not_of(' ');
         if (start != std::string::npos) out.series = out.series.substr(start);
@@ -733,8 +875,6 @@ static bool spanContains(const char *start, size_t len, const std::string &needl
     return false;
 }
 
-// Walks the "cards" array in raw JSON, invoking fn(objStart, objLen) for each
-// top-level object. Shared by sidecar caching, card extraction and parsing.
 template <typename Fn>
 static bool forEachCardObject(const char *json, size_t len, Fn fn) {
     if (!json || !len) return false;
@@ -764,7 +904,7 @@ static bool forEachCardObject(const char *json, size_t len, Fn fn) {
             depth--;
             if (depth == 0 && objStart) {
                 size_t objLen = (size_t)(p - objStart + 1);
-                if (!fn(objStart, objLen)) return true;  // early stop
+                if (!fn(objStart, objLen)) return true;
                 objStart = nullptr;
             }
         }
@@ -780,7 +920,7 @@ static bool extractLibraryCardObject(const char *json, size_t len,
         if (spanContains(objStart, objLen, cardId)) {
             out.assign(objStart, objLen);
             found = true;
-            return false;  // stop
+            return false;
         }
         return true;
     });
@@ -844,18 +984,27 @@ static void fillDetailFromObjects(JsonObjectConst card, JsonObjectConst meta,
             out.duration = firstInt(meta, media, "duration", "durationSeconds");
         }
         if (out.series.empty()) {
-            SeriesInfo si = parseSeries(meta);
+            SeriesInfoParsed si = parseSeries(meta);
             out.series = si.series;
             out.sequenceNumber = si.sequenceNumber;
         }
     }
     if (!content.isNull()) {
+        if (out.chapterCount == 0) {
+            JsonArrayConst chapters = content["chapters"].as<JsonArrayConst>();
+            out.chapterCount = (int)chapters.size();
+            for (JsonObjectConst ch : chapters) {
+                JsonArrayConst tracks = ch["tracks"].as<JsonArrayConst>();
+                out.trackCount += (int)tracks.size();
+            }
+        }
         JsonObjectConst contentMeta = content["metadata"].as<JsonObjectConst>();
         fillDetailFromObjects(content, contentMeta, JsonObjectConst(), out);
     }
 }
 
 static bool parseCardDetailJson(const std::string &cardJson, YotoCardDetail &out) {
+    s_lastDetailJsonBytes = cardJson.size();
     JsonDocument doc(&s_jsonAllocator);
     DeserializationError err = deserializeJson(doc, cardJson);
     if (err != DeserializationError::Ok) {
@@ -888,11 +1037,11 @@ static bool parseCardDetailJson(const std::string &cardJson, YotoCardDetail &out
         out.sequenceNumber = findIntRecursive(root, "sequence_number", "sequenceNumber");
     if (out.duration <= 0) out.duration = findIntRecursive(root, "duration", "durationSeconds");
 
-    ESP_LOGI(TAG, "detail parsed desc=%u author=%u series=%u duration=%d",
+    ESP_LOGI(TAG, "detail parsed desc=%u author=%u series=%u ch=%d dur=%d",
              (unsigned)out.description.size(), (unsigned)out.author.size(),
-             (unsigned)out.series.size(), out.duration);
+             (unsigned)out.series.size(), out.chapterCount, out.duration);
     return !out.description.empty() || !out.author.empty() || !out.genre.empty() ||
-           !out.series.empty() || out.duration > 0;
+           !out.series.empty() || out.duration > 0 || out.chapterCount > 0;
 }
 
 static bool yotoFetchFamilyLibraryCardDetail(const std::string &cardId, YotoCardDetail &out) {
@@ -934,7 +1083,7 @@ static bool parseLibraryCard(JsonObjectConst outer, YotoCard &yc) {
     yc.playbackType = playbackTypeFrom(outer, card, meta);
     toLowerInPlace(yc.playbackType);
     yc.duration = firstInt(meta, media, "duration", "durationSeconds");
-    SeriesInfo si = parseSeries(meta);
+    SeriesInfoParsed si = parseSeries(meta);
     yc.series = si.series;
     yc.sequenceNumber = si.sequenceNumber;
 
@@ -948,8 +1097,6 @@ static bool parseLibraryCard(JsonObjectConst outer, YotoCard &yc) {
     return true;
 }
 
-// Card-by-card filtered parse with a yield between cards; a single
-// full-document parse on the net task can starve IDLE and trip the task WDT.
 static bool parseLibraryCardsStreaming(const char *json, size_t len, YotoCardList &out) {
     JsonDocument filter(&s_jsonAllocator);
     allowLibraryCardFields(filter);
@@ -1025,47 +1172,21 @@ bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
         return parseCardDetailJson(cachedJson, out);
     }
 
-    std::string body = apiGet("/content/" + cardId);
+    PsramString body = apiGet("/content/" + cardId);
     if (body.empty()) return yotoFetchFamilyLibraryCardDetail(cardId, out);
 
+    s_lastDetailJsonBytes = body.size();
     JsonDocument doc(&s_jsonAllocator);
-    if (deserializeJson(doc, body) != DeserializationError::Ok) {
+    if (deserializeJson(doc, body.c_str(), body.size()) != DeserializationError::Ok) {
         return yotoFetchFamilyLibraryCardDetail(cardId, out);
     }
 
-    // API sometimes wraps as {"card": {...}}
     JsonObjectConst card = doc["card"].as<JsonObjectConst>();
     if (card.isNull()) card = doc.as<JsonObjectConst>();
 
     JsonObjectConst meta = card["metadata"].as<JsonObjectConst>();
     JsonObjectConst content = card["content"].as<JsonObjectConst>();
-
-    if (!meta.isNull()) {
-        out.description = jsonString(meta["description"]);
-        out.narrator = jsonString(meta["narrator"]);
-        if (out.narrator.empty()) out.narrator = jsonString(meta["readBy"]);
-        out.genre = jsonString(meta["genre"]);
-        out.author = jsonString(meta["author"]);
-        out.series = jsonString(meta["series"]);
-        out.language = jsonString(meta["language"]);
-        out.sequenceNumber = meta["sequence_number"] | -1;
-        out.duration = meta["duration"] | 0;
-
-        if (out.series.empty()) {
-            SeriesInfo si = parseSeries(meta);
-            out.series = si.series;
-            if (si.sequenceNumber > 0) out.sequenceNumber = si.sequenceNumber;
-        }
-    }
-
-    if (!content.isNull()) {
-        JsonArrayConst chapters = content["chapters"].as<JsonArrayConst>();
-        out.chapterCount = chapters.size();
-        for (JsonObjectConst ch : chapters) {
-            JsonArrayConst tracks = ch["tracks"].as<JsonArrayConst>();
-            out.trackCount += tracks.size();
-        }
-    }
+    fillDetailFromObjects(card, meta, content, out);
 
     if (out.description.empty()) {
         yotoFetchFamilyLibraryCardDetail(cardId, out);
@@ -1103,20 +1224,26 @@ bool yotoStop() {
 bool yotoSetVolume(int vol) {
     std::string did = yotoGetDeviceId();
     if (did.empty()) return false;
-    vol = std::max(0, std::min(100, vol));
+    if ((s_configEndpointSupported || s_statusEndpointSupported) &&
+        (!s_cachedMaxVolumeKnown || uptimeMs() - s_volumeLimitFetchedMs > kVolumeLimitTtlMs)) {
+        YotoDeviceState state;
+        yotoFetchDeviceState(state);
+    }
+    int limit = s_cachedMaxVolumeKnown ? s_cachedMaxVolumeLimit : 100;
+    vol = std::max(0, std::min(limit, vol));
     std::string payload = "{\"volume\":" + std::to_string(vol) + "}";
     return apiPost("/device-v2/" + did + "/command/volume/set", payload);
 }
 
 // ---------- Cover download + PNG decode ----------
 
-// Dedicated PSRAM scratch for raw PNG downloads.
 static uint8_t *s_rawBuf = nullptr;
-static const size_t kRawBufSize = 512 * 1024;  // 240px CDN PNGs are typically < 80 KB
+static const size_t kRawBufSize = 512 * 1024;
 
 static void ensureNetBuffers() {
-    if (!s_rawBuf)
+    if (!s_rawBuf) {
         s_rawBuf = (uint8_t *)heap_caps_malloc(kRawBufSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
 }
 
 struct PngleCoverDecode {
@@ -1132,6 +1259,15 @@ struct PngleCoverDecode {
     bool done = false;
 };
 
+static void fillRgb565Background(uint8_t *buf, size_t pixels, uint16_t color565) {
+    uint8_t lo = (uint8_t)(color565 & 0xFF);
+    uint8_t hi = (uint8_t)(color565 >> 8);
+    for (size_t i = 0; i < pixels; i++) {
+        buf[i * 2]     = lo;
+        buf[i * 2 + 1] = hi;
+    }
+}
+
 static void pngleCoverInit(pngle_t *pngle, uint32_t w, uint32_t h) {
     PngleCoverDecode *ctx = (PngleCoverDecode *)pngle_get_user_data(pngle);
     if (!ctx) return;
@@ -1146,7 +1282,6 @@ static void pngleCoverInit(pngle_t *pngle, uint32_t w, uint32_t h) {
         ctx->outH = 0;
         return;
     }
-    // Aspect-preserving letterbox into the square thumb.
     if ((uint64_t)w * sz > (uint64_t)h * sz) {
         ctx->outH = std::max(1, (int)((uint64_t)h * sz / w));
     } else {
@@ -1154,7 +1289,8 @@ static void pngleCoverInit(pngle_t *pngle, uint32_t w, uint32_t h) {
     }
     ctx->offX = (sz - ctx->outW) / 2;
     ctx->offY = (sz - ctx->outH) / 2;
-    memset(ctx->rgb565, 0xFF, (size_t)sz * sz * 2);
+    // Deep slate card background (#1C2533 -> RGB565 0x1926) for letterbox bars.
+    fillRgb565Background(ctx->rgb565, (size_t)sz * sz, 0x1926);
     ctx->initialized = true;
 }
 
@@ -1164,7 +1300,7 @@ static void pngleCoverDraw(pngle_t *pngle, uint32_t x, uint32_t y, uint32_t w, u
     if (!ctx || !ctx->initialized || !ctx->rgb565 || ctx->pngW == 0 || ctx->pngH == 0) return;
 
     uint8_t r = rgba[0], g = rgba[1], b = rgba[2], a = rgba[3];
-    if (a < 255) {  // blend onto white
+    if (a < 255) {  // blend transparent artwork onto crisp white paper
         r = (uint8_t)((r * a + 255 * (255 - a)) / 255);
         g = (uint8_t)((g * a + 255 * (255 - a)) / 255);
         b = (uint8_t)((b * a + 255 * (255 - a)) / 255);
@@ -1198,8 +1334,6 @@ static void pngleCoverDone(pngle_t *pngle) {
     if (ctx) ctx->done = true;
 }
 
-// Ask the CDN to scale by WIDTH ONLY so tall book covers aren't cropped; the
-// decoder letterboxes into the square thumb.
 static std::string appendImageResizeParams(const std::string &url, int width, int quality) {
     std::string base = url;
     std::string kept;
@@ -1250,8 +1384,8 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
         return false;
     }
 
-    uint8_t *rgb565 = (uint8_t *)heap_caps_malloc((size_t)sz * sz * 2,
-                                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    size_t outBytes = (size_t)sz * sz * 2;
+    uint8_t *rgb565 = psram_alloc_aligned64(outBytes);
     if (!rgb565) {
         ESP_LOGW(TAG, "RGB565 alloc failed");
         return false;
@@ -1273,7 +1407,7 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
 
     size_t consumed = 0;
     while (consumed < (size_t)got) {
-        size_t chunk = std::min((size_t)1024, (size_t)got - consumed);
+        size_t chunk = std::min((size_t)2048, (size_t)got - consumed);
         int fed = pngle_feed(pngle, s_rawBuf + consumed, chunk);
         if (fed < 0) {
             ESP_LOGW(TAG, "pngle decode failed: %s", pngle_error(pngle));
@@ -1283,7 +1417,6 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
         }
         consumed += (size_t)fed;
         if (fed == 0) {
-            // Decoder needs more contiguous data than offered; widen the chunk.
             chunk = std::min((size_t)8192, (size_t)got - consumed);
             fed = pngle_feed(pngle, s_rawBuf + consumed, chunk);
             if (fed <= 0) {
@@ -1304,9 +1437,16 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
         return false;
     }
 
-    ESP_LOGI(TAG, "PNG %ux%u decoded to %dx%d RGB565",
-             (unsigned)ctx.pngW, (unsigned)ctx.pngH, sz, sz);
+    psram_sync_c2m(rgb565, outBytes);
     pngle_destroy(pngle);
     *outRgb565 = rgb565;
     return true;
+}
+
+YotoApiMemoryStats yotoApiMemoryStats() {
+    YotoApiMemoryStats stats;
+    stats.coverScratchBytes = s_rawBuf ? kRawBufSize : 0;
+    stats.lastLibraryBodyBytes = s_lastLibraryBodyBytes;
+    stats.lastDetailJsonBytes = s_lastDetailJsonBytes;
+    return stats;
 }

@@ -3,20 +3,8 @@ __pycache__/
 *.pyc
 .venv/
 .env
-server/tokens/
-server/data/cache/
-server/data/thumbs/
 
-# MicroPython
-firmware/config.py
-firmware/hello.py
-firmware/lib/
-
-# Arduino / PlatformIO
-firmware/arduino/.pio/
-firmware/arduino/src/secrets.h
-
-# ESP-IDF (P4 port)
+# ESP-IDF
 firmware/build/
 firmware/main/secrets.h
 firmware/sdkconfig

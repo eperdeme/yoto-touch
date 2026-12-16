@@ -1,5 +1,38 @@
 #pragma once
-// Net task: WiFi -> SNTP -> Yoto auth -> library fetch -> cover prefetch.
-// Runs on core 0; the LVGL UI task runs on core 1.
+// Core-0 network worker task + thread-safe UI request queue and result mailboxes.
+// The net task NEVER touches LVGL objects; UI polls mailboxes from its timer.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+#include "net/yoto_api.h"
+#include "storage/sd_cache.h"
 
 void net_task_start();
+uint32_t net_task_stack_hwm();
+
+// Non-blocking enqueue helpers (called from LVGL UI thread on Core 1)
+void net_play_card(const std::string &cardId);
+void net_pause();
+void net_resume();
+void net_stop();
+void net_set_volume(int vol);
+void net_fetch_devices();
+void net_fetch_device_state();
+void net_fetch_manifest();
+void net_fetch_page(int page);
+void net_fetch_detail(const std::string &cardId);
+void net_fetch_detail_cover(const std::string &cardId);
+void net_fill_cover(int libraryIndex);
+void net_sign_out();
+
+// Non-blocking mailbox pollers (called from LVGL UI thread on Core 1)
+bool net_pop_status(std::string &outStatus);
+bool net_get_auth_prompt(bool &outActive, std::string &outUserCode, std::string &outUri);
+bool net_pop_manifest(bool &outOk, std::vector<CardMeta> &outCards);
+bool net_pop_page_ready(int &outPage);
+bool net_pop_detail(std::string &outCardId, YotoCardDetail &outDetail);
+bool net_pop_detail_cover(std::string &outCardId, uint8_t *&outRgb565, bool &outOk);
+bool net_pop_devices(bool &outOk, std::vector<YotoDevice> &outDevices);
+bool net_pop_device_state(bool &outOk, YotoDeviceState &outState);
+bool net_pop_cache_fill(int &outIndex, bool &outSaved);

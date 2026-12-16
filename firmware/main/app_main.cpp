@@ -1,11 +1,14 @@
 // app_main.cpp — yoto-touch on Elecrow CrowPanel Advanced 9" ESP32-P4 (V1.2).
-// Boot order: NVS -> display+LVGL -> touch -> SD -> boot UI -> net task.
+// Boot order: NVS -> display+LVGL -> touch -> SD -> app state -> UI -> net task.
 #include "nvs_flash.h"
 #include "esp_log.h"
 
+#include "app/app_state.h"
 #include "board/board.h"
-#include "ui/ui_boot.h"
 #include "net/net_task.h"
+#include "net/yoto_api.h"
+#include "storage/sd_cache.h"
+#include "ui/ui.h"
 
 static const char *TAG = "app";
 
@@ -22,10 +25,15 @@ extern "C" void app_main(void) {
     }
     if (board_sd_mount() != ESP_OK) {
         ESP_LOGW(TAG, "SD mount failed — covers will not be cached");
+    } else {
+        sdcache::begin();
     }
 
+    yotoApiInit();
+    app_state_init();
+
     ui_init();
-    board_backlight_set(90);
+    board_backlight_set(g_app.brightness);
 
     net_task_start();
     ESP_LOGI(TAG, "boot complete");

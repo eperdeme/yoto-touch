@@ -3,6 +3,8 @@
 // Handles OAuth device-code auth, library fetch, cover download, player control.
 // All functions are blocking (intended to run on the net task, not the UI task).
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "app/psram.h"
@@ -11,7 +13,6 @@
 // Returns true if we have a refresh token in NVS.
 bool yotoAuthReady();
 
-// Start device code flow. Returns user_code and verification_uri for display.
 struct DeviceCodeResult {
     std::string userCode;
     std::string verificationUri;
@@ -42,8 +43,22 @@ struct YotoDevice {
 };
 bool yotoListDevices(std::vector<YotoDevice> &out);
 
-// Get or cache the first device ID.
+// Get or cache the selected device ID / name.
 std::string yotoGetDeviceId();
+std::string yotoGetDeviceName();
+void yotoSetDevice(const std::string &deviceId, const std::string &name);
+
+struct YotoDeviceState {
+    int currentVolume = -1;
+    int maxVolumeLimit = 100;
+    bool maxKnown = false;
+    int batteryLevel = -1;
+    int dayMode = -1;
+    bool online = true;
+    std::string activeCardId;
+    std::string playbackStatus;
+};
+bool yotoFetchDeviceState(YotoDeviceState &out);
 
 // ---------- Library ----------
 struct YotoCard {
@@ -85,10 +100,18 @@ bool yotoStop();
 bool yotoSetVolume(int vol);
 
 // ---------- Cover download ----------
-// Download PNG cover and decode to a newly allocated RGB565 buffer of
-// thumbSize x thumbSize (letterboxed). Caller owns *outRgb565 and must free
-// it with heap_caps_free().
+// Download PNG cover and decode to a newly allocated 64-byte aligned PSRAM
+// RGB565 buffer of thumbSize x thumbSize (letterboxed). Caller owns *outRgb565
+// and must free it with heap_caps_free().
 bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSize);
+
+// ---------- Diagnostics ----------
+struct YotoApiMemoryStats {
+    size_t coverScratchBytes = 0;
+    size_t lastLibraryBodyBytes = 0;
+    size_t lastDetailJsonBytes = 0;
+};
+YotoApiMemoryStats yotoApiMemoryStats();
 
 // ---------- Init ----------
 void yotoApiInit();

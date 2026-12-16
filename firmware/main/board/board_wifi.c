@@ -1,51 +1,80 @@
 // board_wifi.c — WiFi station over ESP-Hosted (onboard ESP32-C6 co-processor).
 // With esp_wifi_remote, the standard esp_wifi station API works unchanged; the
 // transport (SDIO to the C6) is configured via sdkconfig.defaults.
+// Keeps reconnecting indefinitely with exponential backoff (capped at 30s) so
+// transient router drops never strand the device offline.
 #include "board.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 
 static const char *TAG = "board_wifi";
 
 static EventGroupHandle_t s_wifi_events = NULL;
 #define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT      BIT1
 
-static bool s_connected = false;
-static int s_retries = 0;
-static const int kMaxRetries = 8;
+static atomic_bool s_connected = false;
+static uint32_t s_backoff_ms = 1000;
+static esp_timer_handle_t s_reconnect_timer = NULL;
+static char s_ip_str[20] = "";
+
+static void reconnect_timer_cb(void *arg) {
+    (void)arg;
+    ESP_LOGI(TAG, "reconnecting WiFi...");
+    esp_wifi_connect();
+}
+
+static void schedule_reconnect(void) {
+    if (!s_reconnect_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = reconnect_timer_cb,
+            .name = "wifi_reconn",
+        };
+        if (esp_timer_create(&args, &s_reconnect_timer) != ESP_OK) {
+            esp_wifi_connect();
+            return;
+        }
+    }
+    esp_timer_stop(s_reconnect_timer);
+    uint32_t delay = s_backoff_ms;
+    s_backoff_ms = (s_backoff_ms < 30000) ? (s_backoff_ms * 2) : 30000;
+    if (s_backoff_ms > 30000) s_backoff_ms = 30000;
+    ESP_LOGW(TAG, "disconnected, retry in %u ms", (unsigned)delay);
+    esp_timer_start_once(s_reconnect_timer, (uint64_t)delay * 1000ULL);
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    (void)arg;
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        s_connected = false;
-        if (s_retries < kMaxRetries) {
-            s_retries++;
-            ESP_LOGW(TAG, "disconnected, retry %d/%d", s_retries, kMaxRetries);
-            esp_wifi_connect();
-        } else {
-            xEventGroupSetBits(s_wifi_events, WIFI_FAIL_BIT);
-        }
+        atomic_store(&s_connected, false);
+        s_ip_str[0] = '\0';
+        xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
+        schedule_reconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
-        ESP_LOGI(TAG, "got ip: " IPSTR, IP2STR(&event->ip_info.ip));
-        s_retries = 0;
-        s_connected = true;
+        snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "got ip: %s", s_ip_str);
+        s_backoff_ms = 1000;
+        atomic_store(&s_connected, true);
+        esp_wifi_set_ps(WIFI_PS_NONE);
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
     }
 }
 
 esp_err_t board_wifi_connect(const char *ssid, const char *password, int timeout_ms) {
     if (!s_wifi_events) s_wifi_events = xEventGroupCreate();
-    xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
 
     static bool inited = false;
     if (!inited) {
@@ -72,16 +101,28 @@ esp_err_t board_wifi_connect(const char *ssid, const char *password, int timeout
     ESP_ERROR_CHECK(esp_wifi_start());
 
     EventBits_t bits = xEventGroupWaitBits(
-        s_wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+        s_wifi_events, WIFI_CONNECTED_BIT,
         pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
 
-    if (bits & WIFI_CONNECTED_BIT) return ESP_OK;
-    if (bits & WIFI_FAIL_BIT) return ESP_FAIL;
-    return ESP_ERR_TIMEOUT;
+    return (bits & WIFI_CONNECTED_BIT) ? ESP_OK : ESP_ERR_TIMEOUT;
 }
 
 bool board_wifi_connected(void) {
-    return s_connected;
+    return atomic_load(&s_connected);
+}
+
+void board_wifi_ip(char *buf, size_t len) {
+    if (!buf || len == 0) return;
+    strlcpy(buf, s_ip_str, len);
+}
+
+int board_wifi_rssi(void) {
+    if (!atomic_load(&s_connected)) return 0;
+    wifi_ap_record_t info = { 0 };
+    if (esp_wifi_sta_get_ap_info(&info) == ESP_OK) {
+        return info.rssi;
+    }
+    return 0;
 }
 
 void board_sntp_start(void) {

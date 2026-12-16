@@ -1,0 +1,490 @@
+// app_state.cpp — NVS persistence, library filtering/sorting, PSRAM LRU cover cache.
+#include "app_state.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <map>
+#include <set>
+#include <unordered_map>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "nvs.h"
+
+static const char *TAG = "app_state";
+static const char *kUiNvsNs = "yoto_ui";
+
+AppState g_app;
+
+static SemaphoreHandle_t s_coverMtx = nullptr;
+static SemaphoreHandle_t s_stateMtx = nullptr;
+static std::unordered_map<std::string, CachedCover *> s_coverCache;
+static std::set<std::string> s_noCoverIds;
+static uint32_t s_lruClock = 1;
+
+static std::string nvsGetStr(nvs_handle_t h, const char *key, const char *def = "") {
+    size_t len = 0;
+    if (nvs_get_str(h, key, nullptr, &len) != ESP_OK || len == 0) return def;
+    std::string out(len, '\0');
+    if (nvs_get_str(h, key, &out[0], &len) != ESP_OK) return def;
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+static void parseRecentHistory(const std::string &raw) {
+    g_app.recentCardIds.clear();
+    size_t start = 0;
+    while (start < raw.size() && (int)g_app.recentCardIds.size() < RECENT_HISTORY_LIMIT) {
+        size_t end = raw.find('\n', start);
+        if (end == std::string::npos) end = raw.size();
+        std::string id = raw.substr(start, end - start);
+        while (!id.empty() && (id.back() == '\r' || id.back() == ' ')) id.pop_back();
+        if (!id.empty() && app_state_recent_rank(id) < 0) {
+            g_app.recentCardIds.push_back(std::move(id));
+        }
+        start = end + 1;
+    }
+}
+
+static void saveRecentHistory() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    std::string raw;
+    for (const auto &id : g_app.recentCardIds) {
+        raw += id;
+        raw += '\n';
+    }
+    nvs_set_str(h, "recent", raw.c_str());
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void app_state_init() {
+    if (!s_coverMtx) s_coverMtx = xSemaphoreCreateMutex();
+    if (!s_stateMtx) s_stateMtx = xSemaphoreCreateMutex();
+    app_state_load_ui();
+}
+
+void app_state_lock() {
+    if (!s_stateMtx) s_stateMtx = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_stateMtx, portMAX_DELAY);
+}
+
+void app_state_unlock() {
+    if (s_stateMtx) xSemaphoreGive(s_stateMtx);
+}
+
+void app_state_load_ui() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READONLY, &h) != ESP_OK) return;
+    g_app.currentSort   = nvsGetStr(h, "sort", "title");
+    g_app.currentAuthor = nvsGetStr(h, "author", "");
+    g_app.currentSeries = nvsGetStr(h, "series", "");
+    g_app.currentSource = nvsGetStr(h, "source", "");
+    parseRecentHistory(nvsGetStr(h, "recent", ""));
+    int32_t pg = 0;
+    if (nvs_get_i32(h, "page", &pg) == ESP_OK && pg >= 0) {
+        g_app.restorePage = (int)pg;
+    }
+    uint8_t bl = BL_ACTIVE_DEFAULT;
+    if (nvs_get_u8(h, "bl_pct", &bl) == ESP_OK && bl >= 10 && bl <= 100) {
+        g_app.brightness = bl;
+    }
+    nvs_close(h);
+
+    // Kid-first landing: if there is play history, open on Recent shelf.
+    if (!g_app.recentCardIds.empty()) {
+        g_app.currentSource = "recent";
+        g_app.restorePage = 0;
+    }
+}
+
+void app_state_save_ui() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, "sort", g_app.currentSort.c_str());
+    nvs_set_str(h, "author", g_app.currentAuthor.c_str());
+    nvs_set_str(h, "series", g_app.currentSeries.c_str());
+    nvs_set_str(h, "source", g_app.currentSource.c_str());
+    nvs_set_i32(h, "page", (int32_t)g_app.currentPage);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void app_state_save_brightness() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "bl_pct", g_app.brightness);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+int app_state_recent_rank(const std::string &cardId) {
+    for (int i = 0; i < (int)g_app.recentCardIds.size(); i++) {
+        if (g_app.recentCardIds[i] == cardId) return i;
+    }
+    return -1;
+}
+
+void app_state_remember_played(const std::string &cardId) {
+    if (cardId.empty()) return;
+    for (auto it = g_app.recentCardIds.begin(); it != g_app.recentCardIds.end(); ) {
+        if (*it == cardId) it = g_app.recentCardIds.erase(it);
+        else ++it;
+    }
+    g_app.recentCardIds.insert(g_app.recentCardIds.begin(), cardId);
+    if ((int)g_app.recentCardIds.size() > RECENT_HISTORY_LIMIT) {
+        g_app.recentCardIds.resize(RECENT_HISTORY_LIMIT);
+    }
+    saveRecentHistory();
+}
+
+int app_state_max_page() {
+    int total = (int)g_app.visibleCardIdx.size();
+    int pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
+    return pages > 0 ? pages : 1;
+}
+
+const CardMeta *app_state_visible_card(int pos) {
+    if (pos < 0 || pos >= (int)g_app.visibleCardIdx.size()) return nullptr;
+    uint16_t idx = g_app.visibleCardIdx[pos];
+    if (idx >= g_app.libraryCards.size()) return nullptr;
+    return &g_app.libraryCards[idx];
+}
+
+const CardMeta *app_state_find_card(const std::string &cardId) {
+    for (const auto &c : g_app.libraryCards) {
+        if (c.id == cardId) return &c;
+    }
+    return nullptr;
+}
+
+std::string app_state_title_for_id(const std::string &cardId) {
+    const CardMeta *c = app_state_find_card(cardId);
+    return c ? c->title : "";
+}
+
+bool app_state_is_creative(const CardMeta &c) {
+    return c.shareType == "myo" || c.shareType.empty();
+}
+
+bool app_state_is_podcast(const CardMeta &c) {
+    return c.playbackType.find("podcast") != std::string::npos;
+}
+
+static bool matchesSource(const CardMeta &c) {
+    const std::string &src = g_app.currentSource;
+    if (src == "creative")  return app_state_is_creative(c);
+    if (src == "purchased") return !app_state_is_creative(c);
+    if (src == "podcasts")  return app_state_is_podcast(c);
+    if (src == "recent")    return app_state_recent_rank(c.id) >= 0 || !c.lastPlayedAt.empty();
+    if (src == "new")       return !c.addedAt.empty();
+    return true;
+}
+
+static bool caseInsensitiveLess(const std::string &a, const std::string &b) {
+    size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)std::tolower((unsigned char)a[i]);
+        unsigned char cb = (unsigned char)std::tolower((unsigned char)b[i]);
+        if (ca != cb) return ca < cb;
+    }
+    return a.size() < b.size();
+}
+
+static bool cardComesBeforeInSeries(const CardMeta &a, const CardMeta &b) {
+    const bool aNum = a.sequenceNumber > 0;
+    const bool bNum = b.sequenceNumber > 0;
+    if (aNum && bNum && a.sequenceNumber != b.sequenceNumber) {
+        return a.sequenceNumber < b.sequenceNumber;
+    }
+    if (aNum != bNum) return aNum;
+    if (a.title != b.title) return caseInsensitiveLess(a.title, b.title);
+    return a.id < b.id;
+}
+
+void app_state_replace_library(std::vector<CardMeta> &&cards) {
+    app_state_lock();
+    g_app.libraryCards.clear();
+    g_app.libraryCards.reserve(cards.size());
+    for (auto &c : cards) {
+        g_app.libraryCards.push_back(std::move(c));
+    }
+    app_state_unlock();
+    cover_cache_clear_no_cover();
+}
+
+void app_state_apply_view(int targetPage) {
+    app_state_lock();
+    auto buildVisible = [&]() {
+        g_app.visibleCardIdx.clear();
+        g_app.visibleCardIdx.reserve(g_app.libraryCards.size());
+        for (int i = 0; i < (int)g_app.libraryCards.size(); i++) {
+            const CardMeta &card = g_app.libraryCards[i];
+            if (!matchesSource(card)) continue;
+            if (!g_app.currentAuthor.empty() && card.author != g_app.currentAuthor) continue;
+            if (!g_app.currentSeries.empty() && card.series != g_app.currentSeries) continue;
+            g_app.visibleCardIdx.push_back((uint16_t)i);
+        }
+    };
+    buildVisible();
+
+    if (g_app.currentSource == "recent" && g_app.visibleCardIdx.empty()) {
+        g_app.currentSource.clear();
+        buildVisible();
+    }
+
+    if (g_app.currentSource == "recent") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = g_app.libraryCards[a];
+                const CardMeta &cb = g_app.libraryCards[b];
+                int ra = app_state_recent_rank(ca.id);
+                int rb = app_state_recent_rank(cb.id);
+                if ((ra >= 0) != (rb >= 0)) return ra >= 0;
+                if (ra >= 0 && rb >= 0 && ra != rb) return ra < rb;
+                if (ca.lastPlayedAt != cb.lastPlayedAt) return ca.lastPlayedAt > cb.lastPlayedAt;
+                return caseInsensitiveLess(ca.title, cb.title);
+            });
+    } else if (g_app.currentSource == "new") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = g_app.libraryCards[a];
+                const CardMeta &cb = g_app.libraryCards[b];
+                if (ca.addedAt != cb.addedAt) return ca.addedAt > cb.addedAt;
+                return caseInsensitiveLess(ca.title, cb.title);
+            });
+    } else if (!g_app.currentSeries.empty()) {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                return cardComesBeforeInSeries(g_app.libraryCards[a], g_app.libraryCards[b]);
+            });
+    } else if (g_app.currentSort == "title_desc") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                return caseInsensitiveLess(g_app.libraryCards[b].title, g_app.libraryCards[a].title);
+            });
+    } else if (g_app.currentSort == "author") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = g_app.libraryCards[a];
+                const CardMeta &cb = g_app.libraryCards[b];
+                if (ca.author != cb.author) return caseInsensitiveLess(ca.author, cb.author);
+                return caseInsensitiveLess(ca.title, cb.title);
+            });
+    } else {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                return caseInsensitiveLess(g_app.libraryCards[a].title, g_app.libraryCards[b].title);
+            });
+    }
+
+    int maxP = app_state_max_page();
+    g_app.currentPage = std::max(0, std::min(targetPage, maxP - 1));
+    size_t visSz = g_app.visibleCardIdx.size();
+    size_t libSz = g_app.libraryCards.size();
+    int curP = g_app.currentPage;
+    app_state_unlock();
+    ESP_LOGI(TAG, "view %u/%u cards (src=%s author=%s series=%s page=%d/%d)",
+             (unsigned)visSz, (unsigned)libSz,
+             g_app.currentSource.empty() ? "*" : g_app.currentSource.c_str(),
+             g_app.currentAuthor.empty() ? "*" : g_app.currentAuthor.c_str(),
+             g_app.currentSeries.empty() ? "*" : g_app.currentSeries.c_str(),
+             curP + 1, maxP);
+}
+
+std::vector<AuthorInfo> app_state_build_authors() {
+    std::map<std::string, int> counts;
+    for (const auto &c : g_app.libraryCards) {
+        if (!c.author.empty()) counts[c.author]++;
+    }
+    std::vector<AuthorInfo> out;
+    out.reserve(counts.size());
+    for (const auto &kv : counts) {
+        out.push_back({kv.first, kv.second});
+    }
+    return out;
+}
+
+std::vector<SeriesDetail> app_state_build_series(bool expand) {
+    std::map<std::string, std::vector<int>> smap;
+    for (int i = 0; i < (int)g_app.libraryCards.size(); i++) {
+        if (!g_app.libraryCards[i].series.empty()) {
+            smap[g_app.libraryCards[i].series].push_back(i);
+        }
+    }
+    std::vector<SeriesDetail> out;
+    for (const auto &kv : smap) {
+        if (kv.second.size() < 2) continue;
+        SeriesDetail s;
+        s.name = kv.first;
+        s.count = (int)kv.second.size();
+        if (expand) {
+            s.cards.reserve(kv.second.size());
+            for (int idx : kv.second) {
+                s.cards.push_back({
+                    g_app.libraryCards[idx].id,
+                    g_app.libraryCards[idx].title,
+                    g_app.libraryCards[idx].sequenceNumber,
+                });
+            }
+            std::sort(s.cards.begin(), s.cards.end(),
+                [](const SeriesDetail::Card &a, const SeriesDetail::Card &b) {
+                    const bool aNum = a.sequenceNumber > 0;
+                    const bool bNum = b.sequenceNumber > 0;
+                    if (aNum && bNum && a.sequenceNumber != b.sequenceNumber) {
+                        return a.sequenceNumber < b.sequenceNumber;
+                    }
+                    if (aNum != bNum) return aNum;
+                    if (a.title != b.title) return caseInsensitiveLess(a.title, b.title);
+                    return a.id < b.id;
+                });
+        }
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+// ---------- PSRAM LRU Cover Cache ----------
+
+void cover_cache_lock() {
+    if (!s_coverMtx) s_coverMtx = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_coverMtx, portMAX_DELAY);
+}
+
+void cover_cache_unlock() {
+    if (s_coverMtx) xSemaphoreGive(s_coverMtx);
+}
+
+const lv_image_dsc_t *cover_cache_get_dsc(const std::string &id) {
+    cover_cache_lock();
+    auto it = s_coverCache.find(id);
+    const lv_image_dsc_t *dsc = nullptr;
+    if (it != s_coverCache.end() && it->second && it->second->data) {
+        it->second->lastUsed = ++s_lruClock;
+        dsc = &it->second->dsc;
+    }
+    cover_cache_unlock();
+    return dsc;
+}
+
+bool cover_cache_has(const std::string &id) {
+    cover_cache_lock();
+    auto it = s_coverCache.find(id);
+    bool has = (it != s_coverCache.end() && it->second && it->second->data != nullptr);
+    cover_cache_unlock();
+    return has;
+}
+
+void cover_cache_insert(const std::string &id, uint8_t *alignedRgb565) {
+    if (id.empty() || !alignedRgb565) return;
+    cover_cache_lock();
+    auto it = s_coverCache.find(id);
+    if (it != s_coverCache.end() && it->second && it->second->data) {
+        // Keep existing descriptor pointer stable for UI thread.
+        cover_cache_unlock();
+        heap_caps_free(alignedRgb565);
+        return;
+    }
+    CachedCover *cv = new CachedCover();
+    cv->data = alignedRgb565;
+    cv->lastUsed = ++s_lruClock;
+    memset(&cv->dsc, 0, sizeof(cv->dsc));
+    cv->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    cv->dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    cv->dsc.header.w = THUMB_SIZE;
+    cv->dsc.header.h = THUMB_SIZE;
+    cv->dsc.header.stride = THUMB_SIZE * 2;
+    cv->dsc.data_size = THUMB_BYTES;
+    cv->dsc.data = cv->data;
+    s_coverCache[id] = cv;
+    s_noCoverIds.erase(id);
+    cover_cache_unlock();
+}
+
+bool cover_cache_is_no_cover(const std::string &id) {
+    cover_cache_lock();
+    bool has = s_noCoverIds.count(id) > 0;
+    cover_cache_unlock();
+    return has;
+}
+
+void cover_cache_mark_no_cover(const std::string &id) {
+    if (id.empty()) return;
+    cover_cache_lock();
+    s_noCoverIds.insert(id);
+    cover_cache_unlock();
+}
+
+void cover_cache_clear_no_cover() {
+    cover_cache_lock();
+    s_noCoverIds.clear();
+    cover_cache_unlock();
+}
+
+void cover_cache_evict(int keepStart, int keepEnd,
+                       const std::function<void(const lv_image_dsc_t *)> &onBeforeFree) {
+    cover_cache_lock();
+    if (s_coverCache.size() <= COVER_CACHE_MAX_RESIDENT) {
+        cover_cache_unlock();
+        return;
+    }
+
+    auto inKeepWindow = [&](const std::string &id) -> bool {
+        if (!g_app.nowPlayingId.empty() && id == g_app.nowPlayingId) return true;
+        for (int i = keepStart; i < keepEnd; i++) {
+            const CardMeta *c = app_state_visible_card(i);
+            if (c && c->id == id) return true;
+        }
+        return false;
+    };
+
+    std::vector<std::pair<uint32_t, std::string>> candidates;
+    candidates.reserve(s_coverCache.size());
+    for (const auto &kv : s_coverCache) {
+        if (!inKeepWindow(kv.first)) {
+            candidates.push_back({kv.second ? kv.second->lastUsed : 0, kv.first});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    size_t toEvict = s_coverCache.size() - COVER_CACHE_MAX_RESIDENT;
+    for (size_t i = 0; i < toEvict && i < candidates.size(); i++) {
+        auto it = s_coverCache.find(candidates[i].second);
+        if (it == s_coverCache.end()) continue;
+        CachedCover *cv = it->second;
+        s_coverCache.erase(it);
+        if (cv) {
+            if (onBeforeFree) onBeforeFree(&cv->dsc);
+            heap_caps_free(cv->data);
+            delete cv;
+        }
+    }
+    cover_cache_unlock();
+}
+
+void cover_cache_clear(const std::function<void(const lv_image_dsc_t *)> &onBeforeFree) {
+    cover_cache_lock();
+    for (auto &kv : s_coverCache) {
+        CachedCover *cv = kv.second;
+        if (cv) {
+            if (onBeforeFree) onBeforeFree(&cv->dsc);
+            heap_caps_free(cv->data);
+            delete cv;
+        }
+    }
+    s_coverCache.clear();
+    s_noCoverIds.clear();
+    cover_cache_unlock();
+}
+
+size_t cover_cache_count() {
+    cover_cache_lock();
+    size_t n = s_coverCache.size();
+    cover_cache_unlock();
+    return n;
+}

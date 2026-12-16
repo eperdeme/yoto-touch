@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "app_main.cpp"
+        "app/app_state.cpp"
         "board/board_display.c"
         "board/board_touch.c"
         "board/board_sd.c"
@@ -9,7 +10,10 @@ idf_component_register(
         "net/http_util.cpp"
         "net/yoto_api.cpp"
         "net/net_task.cpp"
-        "ui/ui_boot.cpp"
+        "ui/ui.cpp"
+        "ui/ui_grid.cpp"
+        "ui/ui_detail.cpp"
+        "ui/ui_modals.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
@@ -18,6 +22,7 @@ idf_component_register(
         esp_http_client
         esp-tls
         esp_lcd
+        esp_mm
         fatfs
         sdmmc
         driver

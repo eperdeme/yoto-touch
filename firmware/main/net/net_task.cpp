@@ -1,30 +1,120 @@
-// net_task.cpp — bring-up network sequence on core 0.
+// net_task.cpp — Core-0 network worker: WiFi, SNTP, OAuth device flow,
+// library sync, cover downloads, and player commands.
 #include "net_task.h"
 
+#include <atomic>
+#include <cstring>
 #include <ctime>
+
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
-#include "board/board.h"
-#include "storage/sd_cache.h"
-#include "net/yoto_api.h"
-#include "ui/ui_boot.h"
+#include "app/app_state.h"
 #include "app/config.h"
+#include "app/psram.h"
+#include "board/board.h"
+#include "net/http_util.h"
+#include "net/yoto_api.h"
+#include "storage/sd_cache.h"
 #include "secrets.h"
 
 static const char *TAG = "net_task";
 
+enum NetCmd : uint8_t {
+    NET_PLAY = 0,
+    NET_PAUSE,
+    NET_RESUME,
+    NET_STOP,
+    NET_VOLUME,
+    NET_FETCH_DEVICES,
+    NET_FETCH_DEVICE_STATE,
+    NET_FETCH_MANIFEST,
+    NET_FETCH_PAGE,
+    NET_FETCH_DETAIL,
+    NET_FETCH_DETAIL_COVER,
+    NET_FILL_COVER,
+    NET_SIGN_OUT,
+};
+
+struct NetRequest {
+    NetCmd cmd;
+    int intArg;
+    char strArg[128];
+};
+
+static QueueHandle_t s_queue = nullptr;
+static TaskHandle_t  s_taskHandle = nullptr;
+static SemaphoreHandle_t s_mboxMtx = nullptr;
+
+// Mailboxes protected by s_mboxMtx
+static bool s_statusDirty = false;
+static std::string s_statusText;
+
+static bool s_authActive = false;
+static std::string s_authCode;
+static std::string s_authUri;
+
+static bool s_manifestReady = false;
+static bool s_manifestOk = false;
+static std::vector<CardMeta> s_manifestCards;
+
+static bool s_pageReady = false;
+static int  s_pageNum = -1;
+
+static bool s_detailReady = false;
+static std::string s_detailId;
+static YotoCardDetail s_detailResult;
+
+static bool s_detailCoverReady = false;
+static bool s_detailCoverOk = false;
+static std::string s_detailCoverId;
+static uint8_t *s_detailCoverPixels = nullptr;
+
+static bool s_devicesReady = false;
+static bool s_devicesOk = false;
+static std::vector<YotoDevice> s_devices;
+
+static bool s_devStateReady = false;
+static bool s_devStateOk = false;
+static YotoDeviceState s_devState;
+
+static bool s_cacheFillReady = false;
+static int  s_cacheFillIndex = -1;
+static bool s_cacheFillSaved = false;
+
+static void postStatus(const char *msg) {
+    if (!s_mboxMtx) return;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_statusText = msg ? msg : "";
+    s_statusDirty = true;
+    xSemaphoreGive(s_mboxMtx);
+}
+
+static void setAuthPrompt(bool active, const std::string &code = "", const std::string &uri = "") {
+    if (!s_mboxMtx) return;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_authActive = active;
+    s_authCode = code;
+    s_authUri = uri;
+    xSemaphoreGive(s_mboxMtx);
+}
+
 static bool runDeviceFlow() {
     DeviceCodeResult dc = yotoStartDeviceFlow();
     if (!dc.ok) {
-        ui_set_status("Pairing failed to start — retrying soon");
+        postStatus("Pairing failed — retrying...");
         return false;
     }
-    ui_show_auth(dc.userCode.c_str(),
-                 !dc.verificationUriComplete.empty() ? dc.verificationUriComplete.c_str()
-                                                     : dc.verificationUri.c_str());
-    ui_set_status("Enter the code at the URL above to pair");
+
+    std::string uri = !dc.verificationUriComplete.empty()
+                          ? dc.verificationUriComplete
+                          : dc.verificationUri;
+    setAuthPrompt(true, dc.userCode, uri);
+    postStatus("Pair with Yoto account");
 
     int elapsed = 0;
     while (elapsed < dc.expiresIn) {
@@ -32,52 +122,24 @@ static bool runDeviceFlow() {
         elapsed += dc.interval;
         std::string r = yotoPollDeviceFlow(dc.deviceCode);
         if (r == "authorized") {
-            ui_hide_auth();
+            setAuthPrompt(false);
             return true;
         }
         if (r == "expired" || r == "error") {
-            ui_hide_auth();
+            setAuthPrompt(false);
             return false;
         }
-        // "pending": keep polling
     }
-    ui_hide_auth();
+    setAuthPrompt(false);
     return false;
 }
 
-static void netTask(void *) {
-    ui_set_status("Connecting to WiFi (%s)...", WIFI_SSID);
-    esp_err_t err = board_wifi_connect(WIFI_SSID, WIFI_PASSWORD, 30000);
-    if (err != ESP_OK) {
-        ui_set_status("WiFi failed (%s) — check secrets.h, rebooting in 10s",
-                      esp_err_to_name(err));
-        vTaskDelay(pdMS_TO_TICKS(10000));
-        esp_restart();
-    }
-
-    board_sntp_start();
-    ui_set_status("WiFi up. Syncing clock...");
-    for (int i = 0; i < 100 && time(nullptr) < 1700000000; i++) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    ESP_LOGI(TAG, "epoch now %lld", (long long)time(nullptr));
-
-    sdcache::begin();
-    yotoApiInit();
-
-    while (!yotoAuthReady()) {
-        ui_set_status("Starting Yoto pairing...");
-        if (!runDeviceFlow()) {
-            vTaskDelay(pdMS_TO_TICKS(5000));
-        }
-    }
-
-    ui_set_status("Authorized. Fetching library...");
+static void syncLibraryNow() {
+    postStatus("Syncing library...");
     YotoCardList cards;
-    if (yotoFetchLibrary(cards)) {
-        ui_set_status("Library: %u cards. Caching manifest...", (unsigned)cards.size());
-
-        std::vector<CardMeta> metas;
+    bool ok = yotoFetchLibrary(cards);
+    std::vector<CardMeta> metas;
+    if (ok) {
         metas.reserve(cards.size());
         for (const YotoCard &c : cards) {
             CardMeta m;
@@ -94,42 +156,418 @@ static void netTask(void *) {
             m.lastPlayedAt = c.lastPlayedAt;
             metas.push_back(std::move(m));
         }
-        sdcache::saveManifest("p4-bringup", metas);
+        sdcache::saveManifest("p4-v9", metas);
+    }
 
-        // Smoke-test the cover pipeline: download the first missing cover,
-        // cache it, and show it on screen.
-        for (const YotoCard &c : cards) {
-            if (c.coverUrl.empty()) continue;
-            uint8_t *rgb = nullptr;
-            if (sdcache::hasCover(c.cardId)) {
-                rgb = (uint8_t *)heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (rgb && !sdcache::loadCover(c.cardId, rgb, THUMB_BYTES)) {
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_manifestCards = std::move(metas);
+    s_manifestOk = ok;
+    s_manifestReady = true;
+    xSemaphoreGive(s_mboxMtx);
+}
+
+static void syncDevicesAndState() {
+    std::vector<YotoDevice> devs;
+    bool ok = yotoListDevices(devs);
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_devices = std::move(devs);
+    s_devicesOk = ok;
+    s_devicesReady = true;
+    xSemaphoreGive(s_mboxMtx);
+
+    if (ok) {
+        YotoDeviceState st;
+        bool stOk = yotoFetchDeviceState(st);
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_devState = st;
+        s_devStateOk = stOk;
+        s_devStateReady = true;
+        xSemaphoreGive(s_mboxMtx);
+    }
+}
+
+static void fetchPageCovers(int page) {
+    struct Job {
+        std::string id;
+        std::string url;
+    };
+    Job jobs[PAGE_SIZE];
+    int count = 0;
+
+    int start = page * PAGE_SIZE;
+    app_state_lock();
+    for (int i = 0; i < PAGE_SIZE; i++) {
+        const CardMeta *c = app_state_visible_card(start + i);
+        if (!c) break;
+        jobs[count++] = {c->id, c->coverUrl};
+    }
+    app_state_unlock();
+
+    for (int i = 0; i < count; i++) {
+        const std::string &id = jobs[i].id;
+        if (id.empty() || cover_cache_has(id) || cover_cache_is_no_cover(id)) {
+            continue;
+        }
+
+        uint8_t *rgb = nullptr;
+        if (sdcache::hasCover(id)) {
+            rgb = psram_alloc_aligned64(THUMB_BYTES);
+            if (rgb) {
+                if (sdcache::loadCover(id, rgb, THUMB_BYTES)) {
+                    psram_sync_c2m(rgb, THUMB_BYTES);
+                } else {
                     heap_caps_free(rgb);
                     rgb = nullptr;
                 }
             }
-            if (!rgb && yotoDownloadCover(c.coverUrl, &rgb, THUMB_SIZE)) {
-                sdcache::saveCover(c.cardId, rgb, THUMB_BYTES);
-            }
-            if (rgb) {
-                ui_show_test_cover(rgb, THUMB_SIZE);
-                heap_caps_free(rgb);
-                ui_set_status("%u cards — cover pipeline OK (%s)",
-                              (unsigned)cards.size(), c.title.c_str());
-                break;
+        }
+
+        bool netAttempted = false;
+        if (!rgb && !jobs[i].url.empty() && board_wifi_connected()) {
+            netAttempted = true;
+            if (yotoDownloadCover(jobs[i].url, &rgb, THUMB_SIZE)) {
+                sdcache::saveCover(id, rgb, THUMB_BYTES);
             }
         }
-    } else {
-        ui_set_status("Library fetch failed — will retry in 30s");
-        vTaskDelay(pdMS_TO_TICKS(30000));
+
+        if (rgb) {
+            cover_cache_insert(id, rgb);  // takes ownership
+        } else if (jobs[i].url.empty() || netAttempted) {
+            cover_cache_mark_no_cover(id);
+        }
+        vTaskDelay(1);
     }
 
-    // Bring-up complete; idle. (Full UI lands in Phase 3.)
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(60000));
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_pageNum = page;
+    s_pageReady = true;
+    xSemaphoreGive(s_mboxMtx);
+}
+
+static bool fillOneCover(int index) {
+    std::string cardId;
+    std::string coverUrl;
+    app_state_lock();
+    if (index >= 0 && index < (int)g_app.libraryCards.size()) {
+        cardId = g_app.libraryCards[index].id;
+        coverUrl = g_app.libraryCards[index].coverUrl;
+    }
+    app_state_unlock();
+
+    if (cardId.empty() || coverUrl.empty() || sdcache::hasCover(cardId)) return false;
+    if (!board_wifi_connected()) return false;
+
+    uint8_t *rgb = nullptr;
+    if (!yotoDownloadCover(coverUrl, &rgb, THUMB_SIZE)) return false;
+    bool saved = sdcache::saveCover(cardId, rgb, THUMB_BYTES);
+    heap_caps_free(rgb);
+    return saved;
+}
+
+static void handleCommand(const NetRequest &req) {
+    switch (req.cmd) {
+    case NET_PLAY:
+        if (board_wifi_connected()) yotoPlayCard(req.strArg);
+        break;
+    case NET_PAUSE:
+        if (board_wifi_connected()) yotoPause();
+        break;
+    case NET_RESUME:
+        if (board_wifi_connected()) yotoResume();
+        break;
+    case NET_STOP:
+        if (board_wifi_connected()) yotoStop();
+        break;
+    case NET_VOLUME:
+        if (board_wifi_connected()) yotoSetVolume(req.intArg);
+        break;
+    case NET_FETCH_DEVICES:
+        if (board_wifi_connected()) syncDevicesAndState();
+        break;
+    case NET_FETCH_DEVICE_STATE:
+        if (board_wifi_connected()) {
+            YotoDeviceState st;
+            bool ok = yotoFetchDeviceState(st);
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_devState = st;
+            s_devStateOk = ok;
+            s_devStateReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        }
+        break;
+    case NET_FETCH_MANIFEST:
+        if (board_wifi_connected()) {
+            syncLibraryNow();
+        } else {
+            postStatus("Offline cache");
+        }
+        break;
+    case NET_FETCH_PAGE:
+        fetchPageCovers(req.intArg);
+        break;
+    case NET_FETCH_DETAIL: {
+        YotoCardDetail detail;
+        if (yotoFetchCardDetail(req.strArg, detail)) {
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_detailResult = std::move(detail);
+            s_detailId = req.strArg;
+            s_detailReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        }
+        break;
+    }
+    case NET_FETCH_DETAIL_COVER: {
+        std::string cardId(req.strArg);
+        std::string coverUrl;
+        app_state_lock();
+        const CardMeta *card = app_state_find_card(cardId);
+        if (card) coverUrl = card->coverUrl;
+        app_state_unlock();
+
+        uint8_t *pixels = nullptr;
+        bool ok = false;
+        if (sdcache::hasDetailCover(cardId)) {
+            pixels = psram_alloc_aligned64(DETAIL_COVER_BYTES);
+            if (pixels && sdcache::loadDetailCover(cardId, pixels, DETAIL_COVER_BYTES)) {
+                psram_sync_c2m(pixels, DETAIL_COVER_BYTES);
+                ok = true;
+            } else if (pixels) {
+                heap_caps_free(pixels);
+                pixels = nullptr;
+            }
+        }
+        if (!ok && !coverUrl.empty() && board_wifi_connected()) {
+            if (yotoDownloadCover(coverUrl, &pixels, DETAIL_COVER_SIZE)) {
+                sdcache::saveDetailCover(cardId, pixels, DETAIL_COVER_BYTES);
+                ok = true;
+            }
+        }
+
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        if (s_detailCoverPixels) {
+            heap_caps_free(s_detailCoverPixels);
+            s_detailCoverPixels = nullptr;
+        }
+        s_detailCoverId = cardId;
+        s_detailCoverPixels = ok ? pixels : nullptr;
+        s_detailCoverOk = ok;
+        s_detailCoverReady = true;
+        xSemaphoreGive(s_mboxMtx);
+        if (!ok && pixels) heap_caps_free(pixels);
+        break;
+    }
+    case NET_FILL_COVER: {
+        bool saved = fillOneCover(req.intArg);
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_cacheFillIndex = req.intArg;
+        s_cacheFillSaved = saved;
+        s_cacheFillReady = true;
+        xSemaphoreGive(s_mboxMtx);
+        break;
+    }
+    case NET_SIGN_OUT:
+        httpCloseKeepAlive();
+        yotoClearTokens();
+        if (board_wifi_connected()) {
+            while (!yotoAuthReady()) {
+                if (!runDeviceFlow()) vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+            syncDevicesAndState();
+            syncLibraryNow();
+        }
+        break;
     }
 }
 
+static void netTask(void *) {
+    postStatus("Connecting WiFi...");
+    esp_err_t err = board_wifi_connect(WIFI_SSID, WIFI_PASSWORD, 20000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "initial WiFi timeout (%s) — continuing in offline mode", esp_err_to_name(err));
+        postStatus("Offline cache (WiFi retrying)");
+    }
+
+    bool syncedOnBoot = false;
+
+    auto performInitialOnlineSync = [&]() {
+        board_sntp_start();
+        for (int i = 0; i < 50 && time(nullptr) < 1700000000; i++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        while (!yotoAuthReady() && board_wifi_connected()) {
+            postStatus("Pairing required...");
+            if (!runDeviceFlow()) vTaskDelay(pdMS_TO_TICKS(5000));
+        }
+        if (yotoAuthReady() && board_wifi_connected()) {
+            syncDevicesAndState();
+            syncLibraryNow();
+            syncedOnBoot = true;
+        }
+    };
+
+    if (board_wifi_connected()) {
+        performInitialOnlineSync();
+    }
+
+    NetRequest req;
+    for (;;) {
+        if (!syncedOnBoot && board_wifi_connected()) {
+            performInitialOnlineSync();
+        }
+        if (xQueueReceive(s_queue, &req, pdMS_TO_TICKS(500)) == pdTRUE) {
+            handleCommand(req);
+        }
+    }
+}
+
+static void sendReq(NetCmd cmd, int intArg = 0, const char *strArg = nullptr) {
+    if (!s_queue) return;
+    NetRequest r = {};
+    r.cmd = cmd;
+    r.intArg = intArg;
+    if (strArg) strlcpy(r.strArg, strArg, sizeof(r.strArg));
+    xQueueSend(s_queue, &r, 0);
+}
+
 void net_task_start() {
-    xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 5, nullptr, 0);
+    if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
+    if (!s_queue) s_queue = xQueueCreate(16, sizeof(NetRequest));
+    xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 5, &s_taskHandle, 0);
+}
+
+uint32_t net_task_stack_hwm() {
+    return s_taskHandle ? (uint32_t)uxTaskGetStackHighWaterMark(s_taskHandle) : 0;
+}
+
+void net_play_card(const std::string &cardId)         { sendReq(NET_PLAY, 0, cardId.c_str()); }
+void net_pause()                                       { sendReq(NET_PAUSE); }
+void net_resume()                                      { sendReq(NET_RESUME); }
+void net_stop()                                        { sendReq(NET_STOP); }
+void net_set_volume(int vol)                           { sendReq(NET_VOLUME, vol); }
+void net_fetch_devices()                               { sendReq(NET_FETCH_DEVICES); }
+void net_fetch_device_state()                          { sendReq(NET_FETCH_DEVICE_STATE); }
+void net_fetch_manifest()                              { sendReq(NET_FETCH_MANIFEST); }
+void net_fetch_page(int page)                          { sendReq(NET_FETCH_PAGE, page); }
+void net_fetch_detail(const std::string &cardId)       { sendReq(NET_FETCH_DETAIL, 0, cardId.c_str()); }
+void net_fetch_detail_cover(const std::string &cardId) { sendReq(NET_FETCH_DETAIL_COVER, 0, cardId.c_str()); }
+void net_fill_cover(int libraryIndex)                  { sendReq(NET_FILL_COVER, libraryIndex); }
+void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
+
+bool net_pop_status(std::string &outStatus) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool dirty = s_statusDirty;
+    if (dirty) {
+        outStatus = s_statusText;
+        s_statusDirty = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return dirty;
+}
+
+bool net_get_auth_prompt(bool &outActive, std::string &outUserCode, std::string &outUri) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    outActive = s_authActive;
+    if (s_authActive) {
+        outUserCode = s_authCode;
+        outUri = s_authUri;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return outActive;
+}
+
+bool net_pop_manifest(bool &outOk, std::vector<CardMeta> &outCards) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_manifestReady;
+    if (ready) {
+        outOk = s_manifestOk;
+        outCards = std::move(s_manifestCards);
+        s_manifestCards.clear();
+        s_manifestReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_page_ready(int &outPage) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_pageReady;
+    if (ready) {
+        outPage = s_pageNum;
+        s_pageReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_detail(std::string &outCardId, YotoCardDetail &outDetail) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_detailReady;
+    if (ready) {
+        outCardId = std::move(s_detailId);
+        outDetail = std::move(s_detailResult);
+        s_detailReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_detail_cover(std::string &outCardId, uint8_t *&outRgb565, bool &outOk) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_detailCoverReady;
+    if (ready) {
+        outCardId = std::move(s_detailCoverId);
+        outRgb565 = s_detailCoverPixels;
+        outOk = s_detailCoverOk;
+        s_detailCoverPixels = nullptr;
+        s_detailCoverOk = false;
+        s_detailCoverReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_devices(bool &outOk, std::vector<YotoDevice> &outDevices) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_devicesReady;
+    if (ready) {
+        outOk = s_devicesOk;
+        outDevices = std::move(s_devices);
+        s_devices.clear();
+        s_devicesReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_device_state(bool &outOk, YotoDeviceState &outState) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_devStateReady;
+    if (ready) {
+        outOk = s_devStateOk;
+        outState = s_devState;
+        s_devStateReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_cache_fill(int &outIndex, bool &outSaved) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_cacheFillReady;
+    if (ready) {
+        outIndex = s_cacheFillIndex;
+        outSaved = s_cacheFillSaved;
+        s_cacheFillReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
 }
