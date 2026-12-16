@@ -15,6 +15,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#else
+#define DMA_ATTR
+#endif
+#include "app/config.h"
 #include "board/board.h"
 
 static const char *TAG = "sd_cache";
@@ -50,15 +56,15 @@ static bool ensureDir(const char *p) {
 }
 
 static const size_t kBounceBytes = 4096;
+DMA_ATTR static uint8_t s_bounce[kBounceBytes];
 
 static bool readBounced(FILE *f, uint8_t *dst, size_t n) {
-    uint8_t bounce[kBounceBytes];
     size_t total = 0;
     while (total < n) {
         size_t chunk = std::min(kBounceBytes, n - total);
-        size_t got = fread(bounce, 1, chunk, f);
+        size_t got = fread(s_bounce, 1, chunk, f);
         if (got == 0) return false;
-        memcpy(dst + total, bounce, got);
+        memcpy(dst + total, s_bounce, got);
         total += got;
         if (got < chunk) break;
     }
@@ -66,12 +72,11 @@ static bool readBounced(FILE *f, uint8_t *dst, size_t n) {
 }
 
 static bool writeBounced(FILE *f, const uint8_t *src, size_t n) {
-    uint8_t bounce[kBounceBytes];
     size_t total = 0;
     while (total < n) {
         size_t chunk = std::min(kBounceBytes, n - total);
-        memcpy(bounce, src + total, chunk);
-        size_t wrote = fwrite(bounce, 1, chunk, f);
+        memcpy(s_bounce, src + total, chunk);
+        size_t wrote = fwrite(s_bounce, 1, chunk, f);
         total += wrote;
         if (wrote < chunk) break;
     }
@@ -133,11 +138,24 @@ static bool loadCoverIn(const std::string &dir, const std::string &id, uint8_t *
     if (!s_ready || id.empty() || !buf) return false;
     SdLock lk;
     std::string p = coverPathIn(dir, id);
-    if (fileSize(p.c_str()) != (long)buf_bytes) return false;
+    long sz = fileSize(p.c_str());
+    if (sz < 0) return false;
+    if (sz != (long)buf_bytes) {
+        if (sz == 0 || (buf_bytes == THUMB_BYTES && sz != THUMB_BYTES) ||
+            (buf_bytes == DETAIL_COVER_BYTES && sz != DETAIL_COVER_BYTES)) {
+            ESP_LOGW(TAG, "removing corrupt cover %s (size=%ld != %u)", p.c_str(), sz, (unsigned)buf_bytes);
+            remove(p.c_str());
+        }
+        return false;
+    }
     FILE *f = fopen(p.c_str(), "rb");
     if (!f) return false;
     bool ok = readBounced(f, buf, buf_bytes);
     fclose(f);
+    if (!ok) {
+        ESP_LOGW(TAG, "removing unreadable cover %s", p.c_str());
+        remove(p.c_str());
+    }
     return ok;
 }
 
@@ -180,7 +198,10 @@ bool loadDetailJson(const std::string &id, std::string &outJson) {
     outJson.resize((size_t)size);
     bool ok = readBounced(f, (uint8_t *)&outJson[0], (size_t)size);
     fclose(f);
-    if (!ok) outJson.clear();
+    if (!ok) {
+        outJson.clear();
+        remove(p.c_str());
+    }
     return ok;
 }
 

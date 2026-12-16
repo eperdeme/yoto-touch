@@ -8,6 +8,7 @@
 #include <cstring>
 #include <unistd.h>
 
+#include "app/device_config.h"
 #include "esp_heap_caps.h"
 #include "fixtures.h"
 #include "host_board.h"
@@ -31,6 +32,7 @@ static void resetEnv(const std::string &sdDir) {
     host_sd_set_root(sdDir);
     host_sd_set_mounted(true);
     sdcache::begin();
+    device_config_init();
     yotoApiInit();
 }
 
@@ -138,14 +140,16 @@ static bool test_refresh_token_rotation_and_transient_safety() {
     TEST_ASSERT_EQ(libCalls, 2);
     TEST_ASSERT_EQ(cards.size(), 22u);
 
-    // Case 3: explicit invalid_grant clears stored auth.
+    // Case 3: explicit invalid_grant clears stored auth and flags yotoAuthRevoked().
     host_http_set_handler([&](const HttpCall &) -> HttpResponse {
         return {400, "{\"error\":\"invalid_grant\"}"};
     });
     host_nvs_set_str("yoto_auth", "access", "");
     yotoApiInit();
+    TEST_ASSERT(!yotoAuthRevoked());
     TEST_ASSERT(!yotoEnsureToken());
     TEST_ASSERT(!yotoAuthReady());
+    TEST_ASSERT(yotoAuthRevoked());
     return true;
 }
 
@@ -208,7 +212,24 @@ static bool test_library_parse_series_podcast_and_fallback() {
     YotoCardDetail det;
     TEST_ASSERT(yotoFetchCardDetail("card-01", det));
     TEST_ASSERT(det.description.find("Gruffalo") != std::string::npos);
+    TEST_ASSERT(det.description.find("\xe2\x80\x94") == std::string::npos);  // em-dash sanitized to '-'
+    TEST_ASSERT(det.chapters.size() == 3u);
+    TEST_ASSERT_STR_EQ(det.chapters[0].key, "01");
     TEST_ASSERT_STR_EQ(det.series, "Gruffalo Tales");
+
+    // Non-series hashtag in note ("Great #bedtime card") must NOT create a bogus series.
+    host_http_set_handler([](const HttpCall &c) -> HttpResponse {
+        if (c.url.find("/card/family/library") != std::string::npos) {
+            return {200, "{\"cards\":[{\"cardId\":\"hash-1\",\"title\":\"Curly \xe2\x80\x99Title\xe2\x80\x9d\","
+                         "\"metadata\":{\"note\":\"Great #bedtime card\"}}]}"};
+        }
+        return {404, ""};
+    });
+    YotoCardList hcards;
+    TEST_ASSERT(yotoFetchLibrary(hcards));
+    TEST_ASSERT_EQ(hcards.size(), 1u);
+    TEST_ASSERT_STR_EQ(hcards[0].series, "");
+    TEST_ASSERT_STR_EQ(hcards[0].title, "Curly 'Title\"");
 
     // Fallback to /content/mine when /card/family/library fails.
     host_http_set_handler([](const HttpCall &c) -> HttpResponse {
@@ -253,6 +274,18 @@ static bool test_multi_device_and_volume_clamping() {
         }
     }
     TEST_ASSERT(sawClamped);
+
+    // Chapter playback includes chapterKey in payload.
+    host_http_clear_calls();
+    TEST_ASSERT(yotoPlayCard("card-01", "02"));
+    bool sawChapter = false;
+    for (const auto &c : host_http_calls()) {
+        if (c.url.find("/command/card/start") != std::string::npos &&
+            c.body.find("\"chapterKey\":\"02\"") != std::string::npos) {
+            sawChapter = true;
+        }
+    }
+    TEST_ASSERT(sawChapter);
     return true;
 }
 

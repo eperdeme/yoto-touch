@@ -185,14 +185,83 @@ static bool matchesSource(const CardMeta &c) {
     return true;
 }
 
-static bool caseInsensitiveLess(const std::string &a, const std::string &b) {
-    size_t n = std::min(a.size(), b.size());
-    for (size_t i = 0; i < n; i++) {
-        unsigned char ca = (unsigned char)std::tolower((unsigned char)a[i]);
-        unsigned char cb = (unsigned char)std::tolower((unsigned char)b[i]);
-        if (ca != cb) return ca < cb;
+static std::string trimLowerKey(const std::string &s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace((unsigned char)s[start])) start++;
+    size_t end = s.size();
+    while (end > start && std::isspace((unsigned char)s[end - 1])) end--;
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; i++) {
+        out += (char)std::tolower((unsigned char)s[i]);
     }
-    return a.size() < b.size();
+    return out;
+}
+
+static bool equalsIgnoreCaseTrimmed(const std::string &a, const std::string &b) {
+    return trimLowerKey(a) == trimLowerKey(b);
+}
+
+std::string app_state_sort_key(const std::string &text) {
+    size_t start = 0;
+    while (start < text.size() && std::isspace((unsigned char)text[start])) start++;
+    size_t end = text.size();
+    while (end > start && std::isspace((unsigned char)text[end - 1])) end--;
+    if (end <= start) return "";
+    std::string s = text.substr(start, end - start);
+    auto startsWithArticle = [&](const char *art, size_t len) -> bool {
+        if (s.size() <= len) return false;
+        for (size_t i = 0; i < len; i++) {
+            if (std::tolower((unsigned char)s[i]) != art[i]) return false;
+        }
+        return true;
+    };
+    if (startsWithArticle("the ", 4)) return s.substr(4);
+    if (startsWithArticle("an ", 3))  return s.substr(3);
+    if (startsWithArticle("a ", 2))   return s.substr(2);
+    return s;
+}
+
+bool app_state_natural_less(const std::string &a, const std::string &b) {
+    size_t ia = 0, ib = 0;
+    while (ia < a.size() && ib < b.size()) {
+        unsigned char ca = (unsigned char)a[ia];
+        unsigned char cb = (unsigned char)b[ib];
+        if (std::isdigit(ca) && std::isdigit(cb)) {
+            uint64_t na = 0, nb = 0;
+            size_t da = 0, db = 0;
+            while (ia < a.size() && std::isdigit((unsigned char)a[ia])) {
+                if (na < (UINT64_MAX - 9) / 10) na = na * 10 + (uint64_t)(a[ia] - '0');
+                ia++;
+                da++;
+            }
+            while (ib < b.size() && std::isdigit((unsigned char)b[ib])) {
+                if (nb < (UINT64_MAX - 9) / 10) nb = nb * 10 + (uint64_t)(b[ib] - '0');
+                ib++;
+                db++;
+            }
+            if (na != nb) return na < nb;
+            if (da != db) return da < db;
+            continue;
+        }
+        unsigned char la = (unsigned char)std::tolower(ca);
+        unsigned char lb = (unsigned char)std::tolower(cb);
+        if (la != lb) return la < lb;
+        ia++;
+        ib++;
+    }
+    return ia == a.size() && ib < b.size();
+}
+
+char app_state_jump_letter(const std::string &text) {
+    std::string k = app_state_sort_key(text);
+    for (char ch : k) {
+        if (std::isalpha((unsigned char)ch)) {
+            return (char)std::toupper((unsigned char)ch);
+        }
+        if (std::isalnum((unsigned char)ch)) break;
+    }
+    return '#';
 }
 
 static bool cardComesBeforeInSeries(const CardMeta &a, const CardMeta &b) {
@@ -202,8 +271,47 @@ static bool cardComesBeforeInSeries(const CardMeta &a, const CardMeta &b) {
         return a.sequenceNumber < b.sequenceNumber;
     }
     if (aNum != bNum) return aNum;
-    if (a.title != b.title) return caseInsensitiveLess(a.title, b.title);
+    if (a.title != b.title) return app_state_natural_less(a.title, b.title);
     return a.id < b.id;
+}
+
+int app_state_series_count(const std::string &series) {
+    std::string key = trimLowerKey(series);
+    if (key.empty()) return 0;
+    int cnt = 0;
+    for (const auto &c : g_app.libraryCards) {
+        if (trimLowerKey(c.series) == key) cnt++;
+    }
+    return cnt;
+}
+
+std::vector<const CardMeta *> app_state_cards_in_series(const std::string &series) {
+    std::vector<const CardMeta *> out;
+    std::string key = trimLowerKey(series);
+    if (key.empty()) return out;
+    for (const auto &c : g_app.libraryCards) {
+        if (trimLowerKey(c.series) == key) out.push_back(&c);
+    }
+    std::sort(out.begin(), out.end(), [](const CardMeta *a, const CardMeta *b) {
+        return cardComesBeforeInSeries(*a, *b);
+    });
+    return out;
+}
+
+std::vector<const CardMeta *> app_state_cards_by_author(const std::string &author) {
+    std::vector<const CardMeta *> out;
+    std::string key = trimLowerKey(author);
+    if (key.empty()) return out;
+    for (const auto &c : g_app.libraryCards) {
+        if (trimLowerKey(c.author) == key) out.push_back(&c);
+    }
+    std::sort(out.begin(), out.end(), [](const CardMeta *a, const CardMeta *b) {
+        std::string sa = trimLowerKey(a->series);
+        std::string sb = trimLowerKey(b->series);
+        if (!sa.empty() && sa == sb) return cardComesBeforeInSeries(*a, *b);
+        return app_state_natural_less(app_state_sort_key(a->title), app_state_sort_key(b->title));
+    });
+    return out;
 }
 
 void app_state_replace_library(std::vector<CardMeta> &&cards) {
@@ -225,8 +333,8 @@ void app_state_apply_view(int targetPage) {
         for (int i = 0; i < (int)g_app.libraryCards.size(); i++) {
             const CardMeta &card = g_app.libraryCards[i];
             if (!matchesSource(card)) continue;
-            if (!g_app.currentAuthor.empty() && card.author != g_app.currentAuthor) continue;
-            if (!g_app.currentSeries.empty() && card.series != g_app.currentSeries) continue;
+            if (!g_app.currentAuthor.empty() && !equalsIgnoreCaseTrimmed(card.author, g_app.currentAuthor)) continue;
+            if (!g_app.currentSeries.empty() && !equalsIgnoreCaseTrimmed(card.series, g_app.currentSeries)) continue;
             g_app.visibleCardIdx.push_back((uint16_t)i);
         }
     };
@@ -247,7 +355,7 @@ void app_state_apply_view(int targetPage) {
                 if ((ra >= 0) != (rb >= 0)) return ra >= 0;
                 if (ra >= 0 && rb >= 0 && ra != rb) return ra < rb;
                 if (ca.lastPlayedAt != cb.lastPlayedAt) return ca.lastPlayedAt > cb.lastPlayedAt;
-                return caseInsensitiveLess(ca.title, cb.title);
+                return app_state_natural_less(app_state_sort_key(ca.title), app_state_sort_key(cb.title));
             });
     } else if (g_app.currentSource == "new") {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
@@ -255,7 +363,7 @@ void app_state_apply_view(int targetPage) {
                 const CardMeta &ca = g_app.libraryCards[a];
                 const CardMeta &cb = g_app.libraryCards[b];
                 if (ca.addedAt != cb.addedAt) return ca.addedAt > cb.addedAt;
-                return caseInsensitiveLess(ca.title, cb.title);
+                return app_state_natural_less(app_state_sort_key(ca.title), app_state_sort_key(cb.title));
             });
     } else if (!g_app.currentSeries.empty()) {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
@@ -265,20 +373,47 @@ void app_state_apply_view(int targetPage) {
     } else if (g_app.currentSort == "title_desc") {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
             [](uint16_t a, uint16_t b) {
-                return caseInsensitiveLess(g_app.libraryCards[b].title, g_app.libraryCards[a].title);
+                return app_state_natural_less(app_state_sort_key(g_app.libraryCards[b].title),
+                                              app_state_sort_key(g_app.libraryCards[a].title));
             });
     } else if (g_app.currentSort == "author") {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
             [](uint16_t a, uint16_t b) {
                 const CardMeta &ca = g_app.libraryCards[a];
                 const CardMeta &cb = g_app.libraryCards[b];
-                if (ca.author != cb.author) return caseInsensitiveLess(ca.author, cb.author);
-                return caseInsensitiveLess(ca.title, cb.title);
+                std::string aa = trimLowerKey(ca.author);
+                std::string ab = trimLowerKey(cb.author);
+                if (aa != ab) {
+                    if (aa.empty() != ab.empty()) return !aa.empty();
+                    return app_state_natural_less(ca.author, cb.author);
+                }
+                std::string sa = trimLowerKey(ca.series);
+                std::string sb = trimLowerKey(cb.series);
+                if (!sa.empty() && sa == sb) return cardComesBeforeInSeries(ca, cb);
+                return app_state_natural_less(app_state_sort_key(ca.title), app_state_sort_key(cb.title));
+            });
+    } else if (g_app.currentSort == "series") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                const CardMeta &ca = g_app.libraryCards[a];
+                const CardMeta &cb = g_app.libraryCards[b];
+                std::string sa = trimLowerKey(ca.series);
+                std::string sb = trimLowerKey(cb.series);
+                if (!sa.empty() && sa == sb) {
+                    return cardComesBeforeInSeries(ca, cb);
+                }
+                std::string ka = app_state_sort_key(!ca.series.empty() ? ca.series : ca.title);
+                std::string kb = app_state_sort_key(!cb.series.empty() ? cb.series : cb.title);
+                if (trimLowerKey(ka) != trimLowerKey(kb)) {
+                    return app_state_natural_less(ka, kb);
+                }
+                return cardComesBeforeInSeries(ca, cb);
             });
     } else {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
             [](uint16_t a, uint16_t b) {
-                return caseInsensitiveLess(g_app.libraryCards[a].title, g_app.libraryCards[b].title);
+                return app_state_natural_less(app_state_sort_key(g_app.libraryCards[a].title),
+                                              app_state_sort_key(g_app.libraryCards[b].title));
             });
     }
 
@@ -297,34 +432,51 @@ void app_state_apply_view(int targetPage) {
 }
 
 std::vector<AuthorInfo> app_state_build_authors() {
-    std::map<std::string, int> counts;
+    struct Entry {
+        std::string display;
+        int count = 0;
+    };
+    std::map<std::string, Entry> counts;
     for (const auto &c : g_app.libraryCards) {
-        if (!c.author.empty()) counts[c.author]++;
+        std::string key = trimLowerKey(c.author);
+        if (key.empty()) continue;
+        auto &e = counts[key];
+        if (e.display.empty()) e.display = c.author;
+        e.count++;
     }
     std::vector<AuthorInfo> out;
     out.reserve(counts.size());
     for (const auto &kv : counts) {
-        out.push_back({kv.first, kv.second});
+        out.push_back({kv.second.display, kv.second.count});
     }
+    std::sort(out.begin(), out.end(), [](const AuthorInfo &a, const AuthorInfo &b) {
+        return app_state_natural_less(a.name, b.name);
+    });
     return out;
 }
 
 std::vector<SeriesDetail> app_state_build_series(bool expand) {
-    std::map<std::string, std::vector<int>> smap;
+    struct Group {
+        std::string display;
+        std::vector<int> indices;
+    };
+    std::map<std::string, Group> smap;
     for (int i = 0; i < (int)g_app.libraryCards.size(); i++) {
-        if (!g_app.libraryCards[i].series.empty()) {
-            smap[g_app.libraryCards[i].series].push_back(i);
-        }
+        std::string key = trimLowerKey(g_app.libraryCards[i].series);
+        if (key.empty()) continue;
+        auto &g = smap[key];
+        if (g.display.empty()) g.display = g_app.libraryCards[i].series;
+        g.indices.push_back(i);
     }
     std::vector<SeriesDetail> out;
     for (const auto &kv : smap) {
-        if (kv.second.size() < 2) continue;
+        if (kv.second.indices.size() < 2) continue;
         SeriesDetail s;
-        s.name = kv.first;
-        s.count = (int)kv.second.size();
+        s.name = kv.second.display;
+        s.count = (int)kv.second.indices.size();
         if (expand) {
-            s.cards.reserve(kv.second.size());
-            for (int idx : kv.second) {
+            s.cards.reserve(kv.second.indices.size());
+            for (int idx : kv.second.indices) {
                 s.cards.push_back({
                     g_app.libraryCards[idx].id,
                     g_app.libraryCards[idx].title,
@@ -339,12 +491,15 @@ std::vector<SeriesDetail> app_state_build_series(bool expand) {
                         return a.sequenceNumber < b.sequenceNumber;
                     }
                     if (aNum != bNum) return aNum;
-                    if (a.title != b.title) return caseInsensitiveLess(a.title, b.title);
+                    if (a.title != b.title) return app_state_natural_less(a.title, b.title);
                     return a.id < b.id;
                 });
         }
         out.push_back(std::move(s));
     }
+    std::sort(out.begin(), out.end(), [](const SeriesDetail &a, const SeriesDetail &b) {
+        return app_state_natural_less(app_state_sort_key(a.name), app_state_sort_key(b.name));
+    });
     return out;
 }
 

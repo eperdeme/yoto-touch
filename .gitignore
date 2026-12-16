@@ -12,9 +12,11 @@ firmware/sdkconfig.old
 firmware/dependencies.lock
 firmware/managed_components/
 
-# Host emulator
+# Host emulator & generated web installer binaries/screenshots
 tools/emu/.cache/
 tools/emu/build/
+web/firmware/
+web/screens/
 
 # Editor
 .vscode/

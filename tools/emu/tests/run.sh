@@ -13,6 +13,7 @@ export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1}"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}"
 
 echo "=== Running host unit & UI tests (ASan + UBSan) ==="
+"$EMU_DIR/build/test_device_config"
 "$EMU_DIR/build/test_sd_cache"
 "$EMU_DIR/build/test_app_state"
 "$EMU_DIR/build/test_yoto_api"

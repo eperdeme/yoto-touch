@@ -31,6 +31,14 @@ Uses the official Yoto API documented at <https://yoto.dev/api/>:
 - Commands: `POST /device-v2/{id}/command/card/start`, `card/pause`, `card/resume`,
   `card/stop`, `volume/set`
 
+## Web Installer & USB Setup (No Toolchain Required)
+
+You can flash the firmware and configure Wi-Fi + your Yoto Developer Client ID straight from desktop **Chrome** or **Edge** over Web Serial:
+
+- **GitHub Pages:** `https://eperdeme.github.io/yoto-touch/` (auto-deployed from `main` by [`.github/workflows/pages.yml`](.github/workflows/pages.yml))
+- **Local preview:** run `make web` (builds the ESP32-P4 binaries via Docker, renders the UI screenshots into `web/screens/`, and validates NVS safety) then `make serve-web` and open `http://localhost:8000`.
+- Flashing uses the 4 explicit partition offsets (`0x2000`, `0x8000`, `0xf000`, `0x20000`), leaving NVS (`0x9000–0xEFFF`) untouched on updates so saved Wi-Fi credentials, Client ID, and OAuth tokens persist.
+
 ## Hardware
 
 | Component | Details |

@@ -25,12 +25,8 @@
 #include "http_util.h"
 #include "storage/sd_cache.h"
 #include "app/config.h"
+#include "app/device_config.h"
 #include "app/psram.h"
-#include "secrets.h"
-
-#ifndef YOTO_CLIENT_ID
-#error "Define YOTO_CLIENT_ID in main/secrets.h (get one at https://dashboard.yoto.dev/)"
-#endif
 
 static const char *TAG = "yoto";
 
@@ -61,6 +57,36 @@ static size_t s_lastDetailJsonBytes  = 0;
 
 static bool contains(const PsramString &hay, const char *needle) {
     return hay.find(needle) != PsramString::npos;
+}
+
+// Replace common UTF-8 punctuation not present in LVGL's built-in ASCII Montserrat
+// fonts (em/en dash, curly quotes, ellipsis, NBSP) and trim surrounding whitespace.
+static std::string sanitizeText(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ) {
+        uint8_t c = (uint8_t)in[i];
+        if (c == 0xC2 && i + 1 < in.size() && (uint8_t)in[i + 1] == 0xA0) {
+            out += ' ';
+            i += 2;
+        } else if (c == 0xE2 && i + 2 < in.size() && (uint8_t)in[i + 1] == 0x80) {
+            uint8_t c2 = (uint8_t)in[i + 2];
+            if (c2 == 0x93 || c2 == 0x94) { out += '-'; i += 3; continue; }
+            if (c2 == 0x98 || c2 == 0x99) { out += '\''; i += 3; continue; }
+            if (c2 == 0x9C || c2 == 0x9D) { out += '"'; i += 3; continue; }
+            if (c2 == 0xA6)               { out += "..."; i += 3; continue; }
+            out += in[i++];
+        } else if (c == '\r' || c == '\n' || c == '\t') {
+            out += ' ';
+            i++;
+        } else {
+            out += in[i++];
+        }
+    }
+    size_t start = out.find_first_not_of(' ');
+    if (start == std::string::npos) return "";
+    size_t end = out.find_last_not_of(' ');
+    return out.substr(start, end - start + 1);
 }
 
 static void toLowerInPlace(std::string &s) {
@@ -184,6 +210,7 @@ static uint64_t s_volumeLimitFetchedMs = 0;
 static const uint64_t kVolumeLimitTtlMs = 5ULL * 60ULL * 1000ULL;
 static bool s_configEndpointSupported = true;
 static bool s_statusEndpointSupported = true;
+static bool s_authRevoked = false;
 
 void yotoApiInit() {
     if (!s_authMtx) s_authMtx = xSemaphoreCreateMutex();
@@ -198,6 +225,7 @@ void yotoApiInit() {
     s_volumeLimitFetchedMs = 0;
     s_configEndpointSupported = true;
     s_statusEndpointSupported = true;
+    s_authRevoked = false;
     loadTokens();
     unlockAuth();
     ESP_LOGI(TAG, "tokens loaded, have_access=%d have_refresh=%d device=%s",
@@ -212,8 +240,16 @@ bool yotoAuthReady() {
     return ready;
 }
 
+bool yotoAuthRevoked() {
+    lockAuth();
+    bool revoked = s_authRevoked;
+    unlockAuth();
+    return revoked;
+}
+
 void yotoClearTokens() {
     lockAuth();
+    s_authRevoked = false;
     clearTokensUnlocked();
     unlockAuth();
 }
@@ -222,8 +258,13 @@ void yotoClearTokens() {
 
 DeviceCodeResult yotoStartDeviceFlow() {
     DeviceCodeResult res;
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) {
+        ESP_LOGW(TAG, "cannot start device flow: Yoto Client ID not configured");
+        return res;
+    }
 
-    std::string body = "client_id=" + std::string(YOTO_CLIENT_ID) +
+    std::string body = "client_id=" + urlEncode(clientId) +
                        "&scope=" + urlEncode(SCOPES) +
                        "&audience=" + urlEncode(YOTO_AUDIENCE);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/device/code",
@@ -252,9 +293,11 @@ DeviceCodeResult yotoStartDeviceFlow() {
 }
 
 std::string yotoPollDeviceFlow(const std::string &deviceCode) {
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) return "error";
     std::string body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
                        "&device_code=" + deviceCode +
-                       "&client_id=" + std::string(YOTO_CLIENT_ID);
+                       "&client_id=" + urlEncode(clientId);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");
 
@@ -269,6 +312,7 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
         if (!newRefresh.empty()) s_refreshToken = newRefresh;
         int expiresIn = doc["expires_in"] | 3600;
         s_tokenExpiresAt = clockValid() ? (uint32_t)(nowEpoch() + expiresIn - 60) : 0;
+        s_authRevoked = false;
         saveTokens();
         unlockAuth();
         ESP_LOGI(TAG, "authorized! tokens saved.");
@@ -293,8 +337,10 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
 enum class RefreshResult { Success, NetworkError, AuthRejected, OtherError };
 
 static RefreshResult refreshAttempt() {
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) return RefreshResult::OtherError;
     std::string body = "grant_type=refresh_token"
-                       "&client_id=" + std::string(YOTO_CLIENT_ID) +
+                       "&client_id=" + urlEncode(clientId) +
                        "&refresh_token=" + urlEncode(s_refreshToken);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");
@@ -339,6 +385,7 @@ static bool refreshTokenUnlocked() {
         if (r == RefreshResult::Success) return true;
         if (r == RefreshResult::AuthRejected) {
             ESP_LOGW(TAG, "refresh token rejected; clearing stored auth");
+            s_authRevoked = true;
             clearTokensUnlocked();
             return false;
         }
@@ -826,6 +873,7 @@ static std::string coverUrlFrom(JsonObjectConst card, JsonObjectConst meta) {
 static JsonObjectConst cardContentObject(JsonObjectConst outer) {
     JsonObjectConst card = outer["card"].as<JsonObjectConst>();
     if (!card.isNull()) return card;
+    if (!outer["metadata"].isNull() || !outer["title"].isNull()) return outer;
     JsonObjectConst content = outer["content"].as<JsonObjectConst>();
     if (!content.isNull()) return content;
     return outer;
@@ -846,17 +894,32 @@ struct SeriesInfoParsed {
 
 static SeriesInfoParsed parseSeries(JsonObjectConst meta) {
     SeriesInfoParsed out;
-    std::string note = jsonString(meta["note"]);
+    std::string note = sanitizeText(jsonString(meta["note"]));
     size_t hashPos = note.rfind('#');
+    bool noteMatched = false;
     if (hashPos != std::string::npos && hashPos > 0) {
-        out.series = note.substr(0, hashPos);
-        while (!out.series.empty() && out.series.back() == ' ') out.series.pop_back();
-        size_t start = out.series.find_first_not_of(' ');
-        if (start != std::string::npos) out.series = out.series.substr(start);
-        out.sequenceNumber = atoi(note.c_str() + hashPos + 1);
-    } else {
-        out.series = jsonString(meta["series"]);
-        out.sequenceNumber = meta["sequence_number"] | -1;
+        size_t numPos = hashPos + 1;
+        while (numPos < note.size() && note[numPos] == ' ') numPos++;
+        if (numPos < note.size() && std::isdigit((unsigned char)note[numPos])) {
+            int seq = 0;
+            size_t cur = numPos;
+            while (cur < note.size() && std::isdigit((unsigned char)note[cur])) {
+                seq = seq * 10 + (note[cur] - '0');
+                cur++;
+            }
+            while (cur < note.size() && note[cur] == ' ') cur++;
+            if (seq > 0 && cur == note.size()) {
+                out.series = sanitizeText(note.substr(0, hashPos));
+                out.sequenceNumber = seq;
+                noteMatched = !out.series.empty();
+            }
+        }
+    }
+    if (!noteMatched) {
+        out.series = sanitizeText(jsonString(meta["series"]));
+        int seq = meta["sequence_number"] | -1;
+        if (seq <= 0) seq = meta["sequenceNumber"] | -1;
+        out.sequenceNumber = seq;
     }
     return out;
 }
@@ -986,10 +1049,10 @@ static void fillDetailFromObjects(JsonObjectConst card, JsonObjectConst meta,
                                   JsonObjectConst content, YotoCardDetail &out) {
     if (!meta.isNull()) {
         if (out.description.empty())
-            out.description = firstString(meta, card, "description", "shortDescription", "summary");
-        if (out.author.empty()) out.author = firstString(meta, card, "author", "artist");
-        if (out.narrator.empty()) out.narrator = firstString(meta, card, "narrator", "readBy");
-        if (out.genre.empty()) out.genre = firstString(meta, card, "genre", "category");
+            out.description = sanitizeText(firstString(meta, card, "description", "shortDescription", "summary"));
+        if (out.author.empty()) out.author = sanitizeText(firstString(meta, card, "author", "artist"));
+        if (out.narrator.empty()) out.narrator = sanitizeText(firstString(meta, card, "narrator", "readBy"));
+        if (out.genre.empty()) out.genre = sanitizeText(firstString(meta, card, "genre", "category"));
         if (out.language.empty()) out.language = languageFrom(meta, card);
         if (out.duration <= 0) {
             JsonObjectConst media = meta["media"].as<JsonObjectConst>();
@@ -1005,9 +1068,24 @@ static void fillDetailFromObjects(JsonObjectConst card, JsonObjectConst meta,
         if (out.chapterCount == 0) {
             JsonArrayConst chapters = content["chapters"].as<JsonArrayConst>();
             out.chapterCount = (int)chapters.size();
+            int chIdx = 0;
             for (JsonObjectConst ch : chapters) {
+                chIdx++;
                 JsonArrayConst tracks = ch["tracks"].as<JsonArrayConst>();
                 out.trackCount += (int)tracks.size();
+                if (out.chapters.size() < 64) {
+                    YotoChapter yc;
+                    yc.key = jsonString(ch["key"]);
+                    yc.title = sanitizeText(jsonString(ch["title"]));
+                    if (yc.title.empty()) yc.title = "Chapter " + std::to_string(chIdx);
+                    yc.duration = ch["duration"] | 0;
+                    if (yc.duration <= 0) {
+                        int sum = 0;
+                        for (JsonObjectConst tr : tracks) sum += (tr["duration"] | 0);
+                        yc.duration = sum;
+                    }
+                    out.chapters.push_back(std::move(yc));
+                }
             }
         }
         JsonObjectConst contentMeta = content["metadata"].as<JsonObjectConst>();
@@ -1039,12 +1117,12 @@ static bool parseCardDetailJson(const std::string &cardJson, YotoCardDetail &out
 
     JsonVariantConst root = doc.as<JsonVariantConst>();
     if (out.description.empty())
-        out.description = findStringRecursive(root, "description", "shortDescription", "summary");
-    if (out.author.empty()) out.author = findStringRecursive(root, "author", "artist");
-    if (out.narrator.empty()) out.narrator = findStringRecursive(root, "narrator", "readBy");
-    if (out.genre.empty()) out.genre = findStringRecursive(root, "genre", "category");
+        out.description = sanitizeText(findStringRecursive(root, "description", "shortDescription", "summary"));
+    if (out.author.empty()) out.author = sanitizeText(findStringRecursive(root, "author", "artist"));
+    if (out.narrator.empty()) out.narrator = sanitizeText(findStringRecursive(root, "narrator", "readBy"));
+    if (out.genre.empty()) out.genre = sanitizeText(findStringRecursive(root, "genre", "category"));
     if (out.language.empty()) out.language = findStringRecursive(root, "language", "locale");
-    if (out.series.empty()) out.series = findStringRecursive(root, "series");
+    if (out.series.empty()) out.series = sanitizeText(findStringRecursive(root, "series"));
     if (out.sequenceNumber <= 0)
         out.sequenceNumber = findIntRecursive(root, "sequence_number", "sequenceNumber");
     if (out.duration <= 0) out.duration = findIntRecursive(root, "duration", "durationSeconds");
@@ -1085,12 +1163,12 @@ static bool parseLibraryCard(JsonObjectConst outer, YotoCard &yc) {
     yc.cardId = firstString(outer, card, "cardId", "contentId", "id");
     if (yc.cardId.empty()) return false;
 
-    yc.title = firstString(outer, card, "title", "name");
+    yc.title = sanitizeText(firstString(outer, card, "title", "name"));
     if (yc.title.empty()) {
-        yc.title = jsonString(meta["title"]);
+        yc.title = sanitizeText(jsonString(meta["title"]));
         if (yc.title.empty()) yc.title = "Untitled";
     }
-    yc.author = firstString(meta, card, "author", "artist");
+    yc.author = sanitizeText(firstString(meta, card, "author", "artist"));
     yc.coverUrl = coverUrlFrom(card, meta);
     yc.playbackType = playbackTypeFrom(outer, card, meta);
     toLowerInPlace(yc.playbackType);
@@ -1208,10 +1286,14 @@ bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
 
 // ---------- Player control ----------
 
-bool yotoPlayCard(const std::string &cardId) {
+bool yotoPlayCard(const std::string &cardId, const std::string &chapterKey) {
     std::string did = yotoGetDeviceId();
     if (did.empty()) return false;
-    std::string payload = "{\"uri\":\"https://yoto.io/" + cardId + "\"}";
+    std::string payload = "{\"uri\":\"https://yoto.io/" + cardId + "\"";
+    if (!chapterKey.empty()) {
+        payload += ",\"chapterKey\":\"" + chapterKey + "\"";
+    }
+    payload += "}";
     return apiPost("/device-v2/" + did + "/command/card/start", payload);
 }
 

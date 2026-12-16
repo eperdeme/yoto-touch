@@ -5,6 +5,8 @@
 #   make test         # run host ASan/UBSan unit + UI tests
 #   make emu          # build headless emulator binary
 #   make screens      # render 1024x600 PNG screenshots to tools/emu/build/screens/
+#   make web          # build firmware + screens + web/ flasher bundle
+#   make serve-web    # serve web/ locally at http://localhost:8000 for Web Serial
 #   make flash        # build + upload
 #   make monitor      # serial monitor
 #   make fm           # build + upload + monitor (the common workflow)
@@ -19,7 +21,7 @@ DIR        := firmware
 PORT       := /dev/cu.usbmodem01
 IDF_IMAGE  := espressif/idf:release-v5.5
 
-.PHONY: build docker-build test emu screens flash monitor fm menuconfig clean
+.PHONY: build docker-build test emu screens web serve-web flash monitor fm menuconfig clean
 
 build:
 	cd $(DIR) && $(IDF_EXPORT) && idf.py build
@@ -35,6 +37,13 @@ emu:
 
 screens:
 	bash tools/make_screens.sh
+
+web:
+	bash tools/build_web.sh
+
+serve-web:
+	@echo "Open http://localhost:8000 in desktop Chrome or Edge"
+	python3 -m http.server 8000 -d web
 
 flash:
 	cd $(DIR) && $(IDF_EXPORT) && idf.py -p $(PORT) flash

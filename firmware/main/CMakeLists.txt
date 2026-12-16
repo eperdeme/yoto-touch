@@ -2,10 +2,12 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "app/app_state.cpp"
+        "app/device_config.cpp"
         "board/board_display.c"
         "board/board_touch.c"
         "board/board_sd.c"
         "board/board_wifi.c"
+        "board/board_console.cpp"
         "storage/sd_cache.cpp"
         "net/http_util.cpp"
         "net/yoto_api.cpp"

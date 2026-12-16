@@ -165,10 +165,61 @@ static bool test_lru_cover_cache_eviction() {
     return true;
 }
 
+static bool test_natural_sort_and_case_insensitive_grouping() {
+    resetAppState();
+
+    // Natural sort, leading article stripping, and case-insensitive series/author grouping
+    std::vector<CardMeta> cards;
+    auto mk = [&](const char *id, const char *title, const char *author,
+                  const char *series, int seq) {
+        CardMeta c;
+        c.id = id;
+        c.title = title;
+        c.author = author;
+        c.series = series;
+        c.sequenceNumber = seq;
+        cards.push_back(std::move(c));
+    };
+    mk("n1", "Harry Potter 10", "J.K. Rowling", "Harry Potter", 10);
+    mk("n2", "Harry Potter 2",  "j.k. rowling ", "harry potter ", 2);
+    mk("n3", "The Gruffalo",    "Julia Donaldson", "", -1);
+    mk("n4", "A Bear Hunt",     "Michael Rosen", "", -1);
+    app_state_replace_library(std::move(cards));
+
+    TEST_ASSERT_EQ(app_state_jump_letter("The Gruffalo"), 'G');
+    TEST_ASSERT_EQ(app_state_jump_letter("A Bear Hunt"), 'B');
+    TEST_ASSERT(app_state_natural_less("Harry Potter 2", "Harry Potter 10"));
+
+    // Title sort strips "A"/"The" and uses natural numeric ordering.
+    g_app.currentSort = "title";
+    app_state_apply_view(0);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "n4");  // "Bear Hunt"
+    TEST_ASSERT_STR_EQ(app_state_visible_card(1)->id, "n3");  // "Gruffalo"
+    TEST_ASSERT_STR_EQ(app_state_visible_card(2)->id, "n2");  // "Harry Potter 2"
+    TEST_ASSERT_STR_EQ(app_state_visible_card(3)->id, "n1");  // "Harry Potter 10"
+
+    // Series & Authors builders merge case/whitespace variants cleanly.
+    auto authors = app_state_build_authors();
+    TEST_ASSERT_EQ(authors.size(), 3u);
+    auto series = app_state_build_series(true);
+    TEST_ASSERT_EQ(series.size(), 1u);
+    TEST_ASSERT_EQ(series[0].count, 2);
+    TEST_ASSERT_STR_EQ(series[0].cards[0].id, "n2");  // #2 before #10
+    TEST_ASSERT_STR_EQ(series[0].cards[1].id, "n1");
+
+    // "series" sort keeps series cards grouped together cleanly.
+    g_app.currentSort = "series";
+    app_state_apply_view(0);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(2)->id, "n2");
+    TEST_ASSERT_STR_EQ(app_state_visible_card(3)->id, "n1");
+    return true;
+}
+
 int main() {
     RUN_TEST(test_filters_and_sorting);
     RUN_TEST(test_recent_history_and_nvs_persistence);
     RUN_TEST(test_lru_cover_cache_eviction);
+    RUN_TEST(test_natural_sort_and_case_insensitive_grouping);
 
     printf("test_app_state: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

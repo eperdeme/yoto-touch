@@ -165,8 +165,13 @@ std::string sampleLibraryJson() {
                  "{\"cardId\":\"%s\",\"shareType\":\"%s\",\"playbackType\":\"%s\","
                  "\"title\":\"%s\",\"createdAt\":\"%s\",\"lastPlayedAt\":\"%s\","
                  "\"metadata\":{\"author\":\"%s\",\"note\":\"%s\",\"duration\":%d,"
-                 "\"description\":\"Follow %s on an unforgettable audio adventure full of music, voices, and sound effects.\","
-                 "\"cover\":{\"imageL\":\"https://cdn.yotoplay.com/covers/%s.png\"}}}",
+                 "\"description\":\"Follow %s on an unforgettable audio adventure — full of music, voices, and sound effects.\","
+                 "\"cover\":{\"imageL\":\"https://cdn.yotoplay.com/covers/%s.png\"}},"
+                 "\"content\":{\"chapters\":["
+                 "{\"key\":\"01\",\"title\":\"Arrival — Into the Woods\",\"duration\":420,\"tracks\":[{}]},"
+                 "{\"key\":\"02\",\"title\":\"The Owl’s Tea House\",\"duration\":540,\"tracks\":[{}]},"
+                 "{\"key\":\"03\",\"title\":\"A Midnight Feast\",\"duration\":480,\"tracks\":[{}]}"
+                 "]}}",
                  c.id, c.share, c.playback, c.title, c.added, c.played,
                  c.author, c.note, c.dur, c.title, c.id);
         json += buf;
@@ -176,13 +181,17 @@ std::string sampleLibraryJson() {
 }
 
 std::string sampleCardDetailJson(const std::string &cardId) {
-    char buf[1024];
+    char buf[1280];
     snprintf(buf, sizeof(buf),
              "{\"card\":{\"cardId\":\"%s\",\"metadata\":{\"author\":\"Julia Donaldson\","
              "\"narrator\":\"Imelda Staunton\",\"genre\":\"Stories\","
              "\"series\":\"Gruffalo Tales\",\"sequence_number\":1,\"duration\":1800,"
-             "\"description\":\"A clever mouse takes a stroll through the deep dark wood and outwits every hungry creature along the way.\"},"
-             "\"content\":{\"chapters\":[{\"title\":\"Ch 1\",\"tracks\":[{},{}]},{\"title\":\"Ch 2\",\"tracks\":[{}]}]}}}",
+             "\"description\":\"A clever mouse takes a stroll through the deep dark wood — and outwits every hungry creature.\"},"
+             "\"content\":{\"chapters\":["
+             "{\"key\":\"01\",\"title\":\"Deep Dark Wood\",\"duration\":600,\"tracks\":[{},{}]},"
+             "{\"key\":\"02\",\"title\":\"The Snake’s Logpile\",\"duration\":600,\"tracks\":[{}]},"
+             "{\"key\":\"03\",\"title\":\"Gruffalo Crumble\",\"duration\":600,\"tracks\":[{}]}"
+             "]}}}",
              cardId.c_str());
     return buf;
 }

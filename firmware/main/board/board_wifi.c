@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/task.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -26,6 +27,7 @@ static atomic_bool s_connected = false;
 static uint32_t s_backoff_ms = 1000;
 static esp_timer_handle_t s_reconnect_timer = NULL;
 static char s_ip_str[20] = "";
+static portMUX_TYPE s_ip_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void reconnect_timer_cb(void *arg) {
     (void)arg;
@@ -58,12 +60,16 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         atomic_store(&s_connected, false);
+        taskENTER_CRITICAL(&s_ip_mux);
         s_ip_str[0] = '\0';
+        taskEXIT_CRITICAL(&s_ip_mux);
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
         schedule_reconnect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        taskENTER_CRITICAL(&s_ip_mux);
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&event->ip_info.ip));
+        taskEXIT_CRITICAL(&s_ip_mux);
         ESP_LOGI(TAG, "got ip: %s", s_ip_str);
         s_backoff_ms = 1000;
         atomic_store(&s_connected, true);
@@ -113,7 +119,9 @@ bool board_wifi_connected(void) {
 
 void board_wifi_ip(char *buf, size_t len) {
     if (!buf || len == 0) return;
+    taskENTER_CRITICAL(&s_ip_mux);
     strlcpy(buf, s_ip_str, len);
+    taskEXIT_CRITICAL(&s_ip_mux);
 }
 
 int board_wifi_rssi(void) {

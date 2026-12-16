@@ -359,6 +359,13 @@ BaseType_t xQueueReceive(QueueHandle_t qh, void *item, TickType_t ticks) {
     return pdTRUE;
 }
 
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t qh) {
+    if (!qh) return 0;
+    auto *q = static_cast<HostQueue *>(qh);
+    std::lock_guard<std::mutex> lk(q->mtx);
+    return (UBaseType_t)q->items.size();
+}
+
 BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn, const char *, uint32_t,
                                    void *arg, UBaseType_t, TaskHandle_t *handle, BaseType_t) {
     if (!fn) return pdFALSE;

@@ -105,8 +105,20 @@ static bool test_covers_160_and_320_sidecars_and_purge() {
     TEST_ASSERT(sdcache::loadDetailCover("card-a", got320.data(), got320.size()));
     TEST_ASSERT(memcmp(cov160.data(), got160.data(), THUMB_BYTES) == 0);
     TEST_ASSERT(memcmp(cov320.data(), got320.data(), DETAIL_COVER_BYTES) == 0);
-    // Size mismatch rejected cleanly.
+    // Size mismatch rejected cleanly (without destroying valid THUMB_BYTES file on caller mismatch).
     TEST_ASSERT(!sdcache::loadCover("card-a", got160.data(), THUMB_BYTES - 2));
+    TEST_ASSERT(sdcache::hasCover("card-a"));
+
+    // Corrupt/truncated .565 cover file self-heals by unlinking on load attempt.
+    std::string badPath = sd + "/yoto/covers160/bad-cov.565";
+    FILE *bf = fopen(badPath.c_str(), "wb");
+    TEST_ASSERT(bf != nullptr);
+    uint8_t partial[32] = {1, 2, 3};
+    fwrite(partial, 1, sizeof(partial), bf);
+    fclose(bf);
+    TEST_ASSERT(sdcache::hasCover("bad-cov"));
+    TEST_ASSERT(!sdcache::loadCover("bad-cov", got160.data(), THUMB_BYTES));
+    TEST_ASSERT(!sdcache::hasCover("bad-cov"));
 
     const char *json = "{\"cardId\":\"card-a\",\"title\":\"Test\"}";
     TEST_ASSERT(sdcache::saveDetailJson("card-a", json, strlen(json)));

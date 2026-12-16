@@ -15,6 +15,7 @@ SHOTS=(
   browse_series
   browse_authors
   auth_qr
+  setup
   dev
 )
 
