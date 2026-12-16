@@ -26,6 +26,7 @@ static const char *TAG = "ui";
 static lv_obj_t *s_bootSplash = nullptr;
 static lv_obj_t *s_bootSplashLabel = nullptr;
 
+static lv_obj_t *s_setupOverlay = nullptr;
 static lv_obj_t *s_authOverlay = nullptr;
 static std::string s_authShownCode;
 
@@ -55,6 +56,87 @@ void ui_hide_boot_splash() {
     lv_obj_delete_async(s_bootSplash);
     s_bootSplash = nullptr;
     s_bootSplashLabel = nullptr;
+}
+
+void ui_hide_setup_overlay() {
+    if (s_setupOverlay) {
+        lv_obj_delete_async(s_setupOverlay);
+        s_setupOverlay = nullptr;
+    }
+}
+
+void ui_show_setup_overlay() {
+    if (s_setupOverlay) return;
+    ui_hide_boot_splash();
+
+    s_setupOverlay = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(s_setupOverlay, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
+    lv_obj_align(s_setupOverlay, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(s_setupOverlay, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_opa(s_setupOverlay, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_setupOverlay, 0, 0);
+    lv_obj_set_style_radius(s_setupOverlay, 0, 0);
+    lv_obj_set_style_pad_all(s_setupOverlay, 40, 0);
+    lv_obj_set_scrollable(s_setupOverlay, false);
+    lv_obj_set_flex_flow(s_setupOverlay, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_setupOverlay, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_setupOverlay, 48, 0);
+
+    lv_obj_t *qrBox = lv_obj_create(s_setupOverlay);
+    lv_obj_set_size(qrBox, 288, 288);
+    lv_obj_set_style_bg_color(qrBox, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(qrBox, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(qrBox, 20, 0);
+    lv_obj_set_style_border_width(qrBox, 0, 0);
+    lv_obj_set_style_pad_all(qrBox, 14, 0);
+    lv_obj_set_scrollable(qrBox, false);
+
+    lv_obj_t *qr = lv_qrcode_create(qrBox);
+    lv_qrcode_set_size(qr, 260);
+    lv_qrcode_set_dark_color(qr, lv_color_hex(theme::kBgCanvas));
+    lv_qrcode_set_light_color(qr, lv_color_white());
+    lv_qrcode_update(qr, YOTO_WEB_INSTALLER_URL, strlen(YOTO_WEB_INSTALLER_URL));
+    lv_obj_center(qr);
+
+    lv_obj_t *col = lv_obj_create(s_setupOverlay);
+    lv_obj_set_size(col, 520, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(col, 0, 0);
+    lv_obj_set_style_pad_all(col, 0, 0);
+    lv_obj_set_scrollable(col, false);
+    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(col, 14, 0);
+
+    lv_obj_t *title = lv_label_create(col);
+    lv_label_set_text(title, LV_SYMBOL_SETTINGS "  Setup yoto-touch");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(theme::kTextPrimary), 0);
+
+    lv_obj_t *sub = lv_label_create(col);
+    lv_label_set_text(sub, "Configure Wi-Fi and your Yoto Client ID over USB:");
+    lv_obj_set_width(sub, 520);
+    lv_label_set_long_mode(sub, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(sub, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(sub, lv_color_hex(theme::kTextMuted), 0);
+
+    lv_obj_t *urlLbl = lv_label_create(col);
+    lv_label_set_text(urlLbl, YOTO_WEB_INSTALLER_URL);
+    lv_obj_set_width(urlLbl, 520);
+    lv_label_set_long_mode(urlLbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(urlLbl, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(urlLbl, lv_color_hex(theme::kAccentBlue), 0);
+
+    lv_obj_t *steps = lv_label_create(col);
+    lv_label_set_text(steps,
+        "1. Keep this display plugged into your computer via USB-C.\n"
+        "2. Open the installer URL above in desktop Chrome or Edge.\n"
+        "3. Click Connect Board, enter Wi-Fi + Client ID, then Save & Reboot.");
+    lv_obj_set_width(steps, 520);
+    lv_label_set_long_mode(steps, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(steps, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(steps, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_line_space(steps, 6, 0);
 }
 
 void ui_hide_auth_overlay() {
@@ -326,6 +408,16 @@ static int nextPrefetchPage() {
 
 static void uiPollTimerCb(lv_timer_t *) {
     tickIdleBacklight();
+
+    // 0. USB provisioning setup overlay
+    static bool s_setupShownByNet = false;
+    if (net_needs_setup()) {
+        s_setupShownByNet = true;
+        ui_show_setup_overlay();
+    } else if (s_setupShownByNet) {
+        s_setupShownByNet = false;
+        ui_hide_setup_overlay();
+    }
 
     // 1. Auth pairing overlay state
     bool authActive = false;

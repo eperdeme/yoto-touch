@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>yoto-touch — Web Installer &amp; USB Setup</title>
+  <link rel="stylesheet" href="style.css?v=cbd3d618dd8e7d97">
+  <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="hero-copy">
+        <span class="badge">CrowPanel Advanced 9" · ESP32-P4 · 1024×600</span>
+        <h1>yoto-touch Web Installer</h1>
+        <p class="lead">
+          Flash the standalone ESP32-P4 Yoto library controller straight from desktop Chrome or Edge, then save your Wi-Fi and Yoto Client ID over USB — no ESP-IDF toolchain required.
+        </p>
+        <div class="hero-meta">
+          <span class="pill" id="fw-version">Version: loading...</span>
+          <span class="pill pill-green" id="serial-support-pill">Checking Web Serial...</span>
+        </div>
+      </div>
+
+      <div class="preview-grid" aria-label="yoto-touch UI screenshots">
+        <figure class="shot">
+          <img src="screens/grid.png" alt="yoto-touch 5x2 cover grid">
+          <figcaption>5×2 Cover Grid</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="screens/detail.png" alt="yoto-touch card detail view">
+          <figcaption>Card Detail &amp; Chapters</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="screens/browse_series.png" alt="yoto-touch 2-pane series browser">
+          <figcaption>Series &amp; Author Browser</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="screens/setup.png" alt="yoto-touch USB setup screen">
+          <figcaption>First-Boot Setup Screen</figcaption>
+        </figure>
+      </div>
+    </header>
+
+    <div class="banner banner-error" id="unsupported-banner" hidden>
+      <strong>Web Serial is not available in this browser.</strong>
+      Open this page in desktop <strong>Chrome</strong> or <strong>Microsoft Edge</strong> over HTTPS or <code>localhost</code>.
+    </div>
+
+    <section class="card">
+      <div class="step-head">
+        <span class="step-num">01</span>
+        <div>
+          <p class="eyebrow">USB Flasher</p>
+          <h2>Install or update firmware</h2>
+        </div>
+      </div>
+
+      <p class="muted">
+        Plug your CrowPanel Advanced 9" into your computer with a USB-C data cable, then click <strong>Install firmware</strong> and select the serial port.
+      </p>
+
+      <div class="flash-actions">
+        <esp-web-install-button id="flash-button" manifest="manifest.json?v=04f06647e3c7372a">
+          <button class="btn btn-primary" id="flash-activate" slot="activate">Install firmware</button>
+          <span slot="unsupported">Use desktop Chrome or Edge to flash this board.</span>
+          <span slot="not-allowed">This installer requires HTTPS or localhost.</span>
+        </esp-web-install-button>
+        <span class="hint" id="manifest-info">Checking manifest.json...</span>
+      </div>
+
+      <details class="note">
+        <summary>Updating an existing board &amp; download mode tips</summary>
+        <ul>
+          <li><strong>Updating?</strong> Leave <em>Erase device</em> <strong>unchecked</strong>. All 4 flash segments avoid the NVS partition (<code>0x9000–0xEFFF</code>), so your Wi-Fi, Yoto login, and settings stay intact.</li>
+          <li><strong>Blank / stuck board?</strong> Hold the <strong>BOOT</strong> button, press and release <strong>RESET</strong>, then release <strong>BOOT</strong> before clicking <em>Install firmware</em>.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section class="card">
+      <div class="step-head step-head-split">
+        <div class="step-title-group">
+          <span class="step-num">02</span>
+          <div>
+            <p class="eyebrow">USB Provisioning</p>
+            <h2>Configure Wi-Fi &amp; Yoto Client ID</h2>
+          </div>
+        </div>
+        <span class="conn-pill" id="conn-state">Not connected</span>
+      </div>
+
+      <p class="muted">
+        After flashing finishes (and you close the installer dialog), click <strong>Connect Board</strong> below to send your Wi-Fi credentials and Yoto Client ID directly into NVS over USB.
+        Need a Client ID? Create one at <a href="https://dashboard.yoto.dev/" target="_blank" rel="noreferrer">dashboard.yoto.dev</a>.
+      </p>
+
+      <div class="connect-row">
+        <button class="btn btn-secondary" id="connect-btn" type="button">Connect Board</button>
+        <button class="btn btn-ghost" id="disconnect-btn" type="button" hidden>Disconnect</button>
+        <span class="hint" id="board-summary">No board selected yet.</span>
+      </div>
+
+      <form id="cfg-form" class="cfg-form">
+        <div class="field-grid">
+          <label class="field">
+            <span>Wi-Fi Network (SSID)</span>
+            <input type="text" id="wifi-ssid" maxlength="32" placeholder="Your 2.4 GHz Wi-Fi name" autocomplete="off" required>
+          </label>
+
+          <label class="field">
+            <span>Wi-Fi Password</span>
+            <div class="pw-wrap">
+              <input type="password" id="wifi-pass" maxlength="64" placeholder="Leave blank for open network" autocomplete="off">
+              <button class="btn btn-small btn-ghost" id="toggle-pw" type="button">Show</button>
+            </div>
+          </label>
+
+          <label class="field field-wide">
+            <span>Yoto Developer Client ID</span>
+            <input type="text" id="client-id" maxlength="128" placeholder="From dashboard.yoto.dev" autocomplete="off" required>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn btn-success" id="save-btn" type="submit" disabled>Save &amp; Reboot</button>
+          <button class="btn btn-ghost" id="reboot-btn" type="button" disabled>Reboot</button>
+          <button class="btn btn-danger-ghost" id="clear-btn" type="button" disabled>Clear Saved Config</button>
+        </div>
+      </form>
+
+      <div class="status-box" id="cfg-status" role="status" hidden></div>
+
+      <details class="console-details" open>
+        <summary>
+          <span>USB Serial Log</span>
+          <button class="btn btn-small btn-ghost" id="clear-log-btn" type="button">Clear</button>
+        </summary>
+        <pre class="serial-log" id="serial-log">Ready.</pre>
+      </details>
+    </section>
+
+    <section class="card card-compact">
+      <div class="step-head">
+        <span class="step-num">03</span>
+        <div>
+          <p class="eyebrow">Yoto Account Pairing</p>
+          <h2>Scan QR code on the 9" screen</h2>
+        </div>
+      </div>
+      <p class="muted">
+        Once saved, the CrowPanel reboots, connects to Wi-Fi, and displays a <strong>Sign in to Yoto</strong> QR code. Scan it with your phone to authorize your family library — cached covers and card details stay saved on microSD.
+      </p>
+    </section>
+
+    <footer class="footer">
+      <a href="https://github.com/eperdeme/yoto-touch" target="_blank" rel="noreferrer">GitHub Repository</a>
+      <span>·</span>
+      <a href="https://yoto.dev/api/" target="_blank" rel="noreferrer">Yoto Developer Docs</a>
+    </footer>
+  </main>
+
+  <script type="module" src="installer.js?v=df6feae1818f93de"></script>
+</body>
+</html>

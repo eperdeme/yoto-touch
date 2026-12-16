@@ -27,6 +27,7 @@ void net_fill_cover(int libraryIndex);
 void net_sign_out();
 
 // Non-blocking mailbox pollers (called from LVGL UI thread on Core 1)
+bool net_needs_setup();
 bool net_pop_status(std::string &outStatus);
 bool net_get_auth_prompt(bool &outActive, std::string &outUserCode, std::string &outUri);
 bool net_pop_manifest(bool &outOk, std::vector<CardMeta> &outCards);

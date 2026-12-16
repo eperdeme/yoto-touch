@@ -9,6 +9,7 @@
 
 #include "app/app_state.h"
 #include "app/config.h"
+#include "app/device_config.h"
 #include "app/psram.h"
 #include "board/board.h"
 #include "esp_lvgl_port.h"
@@ -45,6 +46,7 @@ static void setupEmuData(bool authenticated) {
     }
 
     yotoApiInit();
+    device_config_init();
     app_state_init();
 
     if (authenticated) {
@@ -106,7 +108,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             outPath = argv[++i];
         } else {
-            fprintf(stderr, "Usage: %s --shot <grid|detail|player|browse_series|browse_authors|auth_qr|dev> --out <file.ppm>\n", argv[0]);
+            fprintf(stderr, "Usage: %s --shot <grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>\n", argv[0]);
             return 1;
         }
     }
@@ -115,6 +117,12 @@ int main(int argc, char **argv) {
         setupEmuData(false);
         lvgl_port_lock(0);
         ui_show_auth_overlay("ABCD-1234", "https://yoto.io/link?user_code=ABCD-1234");
+        lvgl_port_unlock();
+        host_step_ms(120);
+    } else if (shot == "setup") {
+        setupEmuData(false);
+        lvgl_port_lock(0);
+        ui_show_setup_overlay();
         lvgl_port_unlock();
         host_step_ms(120);
     } else {

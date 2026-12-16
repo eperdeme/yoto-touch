@@ -15,12 +15,12 @@
 
 #include "app/app_state.h"
 #include "app/config.h"
+#include "app/device_config.h"
 #include "app/psram.h"
 #include "board/board.h"
 #include "net/http_util.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
-#include "secrets.h"
 
 static const char *TAG = "net_task";
 
@@ -61,6 +61,7 @@ static std::string s_statusText;
 static bool s_authActive = false;
 static std::string s_authCode;
 static std::string s_authUri;
+static std::atomic<bool> s_needsSetup{false};
 
 static bool s_manifestReady = false;
 static bool s_manifestOk = false;
@@ -423,8 +424,20 @@ static void handleCommand(const NetRequest &req) {
 }
 
 static void netTask(void *) {
+    if (!device_config_is_ready()) {
+        s_needsSetup.store(true);
+        postStatus("Setup required");
+        ESP_LOGW(TAG, "device not provisioned; waiting for USB serial setup");
+        while (!device_config_is_ready()) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+        s_needsSetup.store(false);
+    }
+
     postStatus("Connecting WiFi...");
-    esp_err_t err = board_wifi_connect(WIFI_SSID, WIFI_PASSWORD, 20000);
+    std::string ssid = device_config_wifi_ssid();
+    std::string pass = device_config_wifi_password();
+    esp_err_t err = board_wifi_connect(ssid.c_str(), pass.c_str(), 20000);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "initial WiFi timeout (%s) — continuing in offline mode", esp_err_to_name(err));
         postStatus("Offline cache (WiFi retrying)");
@@ -540,6 +553,10 @@ void net_fill_cover(int libraryIndex) {
     wakeWorker();
 }
 void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
+
+bool net_needs_setup() {
+    return s_needsSetup.load();
+}
 
 bool net_pop_status(std::string &outStatus) {
     if (!s_mboxMtx) return false;

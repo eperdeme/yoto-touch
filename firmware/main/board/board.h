@@ -65,6 +65,9 @@ int board_wifi_rssi(void);
 // SNTP: begins time sync (non-blocking). time() becomes valid once synced.
 void board_sntp_start(void);
 
+// Start background USB serial console for Web Serial setup (YOTO PING/SET/REBOOT).
+void board_console_start(void);
+
 #ifdef __cplusplus
 }
 #endif

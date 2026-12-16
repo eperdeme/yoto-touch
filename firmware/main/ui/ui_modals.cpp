@@ -753,7 +753,7 @@ static void populateDevTelemetry() {
 
     char ip[24] = "";
     board_wifi_ip(ip, sizeof(ip));
-    addLine("Hardware: CrowPanel 9\" ESP32-P4 (IDF %s)\n", esp_get_idf_version());
+    addLine("Hardware: CrowPanel 9\" ESP32-P4 v%s (IDF %s)\n", YOTO_TOUCH_VERSION, esp_get_idf_version());
     addLine("WiFi: %s  IP=%s  RSSI=%d dBm\n",
             board_wifi_connected() ? "connected" : "offline",
             ip[0] ? ip : "-", board_wifi_rssi());

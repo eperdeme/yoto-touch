@@ -255,5 +255,6 @@ int board_wifi_rssi(void) {
 }
 
 void board_sntp_start(void) {}
+void board_console_start(void) {}
 
 }  // extern "C"

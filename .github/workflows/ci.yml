@@ -33,9 +33,8 @@ jobs:
       image: espressif/idf:release-v5.5
     steps:
       - uses: actions/checkout@v4
-      - name: Configure placeholder secrets & build esp32p4
+      - name: Build esp32p4 (public build without secrets.h)
         run: |
-          cp firmware/main/secrets.h.example firmware/main/secrets.h
           cd firmware
           idf.py set-target esp32p4
           idf.py build

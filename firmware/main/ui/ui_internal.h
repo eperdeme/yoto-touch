@@ -28,6 +28,8 @@ void ui_note_local_playback_action();
 void ui_show_toast(const std::string &msg, bool isError = false);
 
 // Overlays & splash (ui.cpp)
+void ui_show_setup_overlay();
+void ui_hide_setup_overlay();
 void ui_show_auth_overlay(const std::string &userCode, const std::string &uri);
 void ui_hide_auth_overlay();
 void ui_hide_boot_splash();

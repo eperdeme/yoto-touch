@@ -25,12 +25,8 @@
 #include "http_util.h"
 #include "storage/sd_cache.h"
 #include "app/config.h"
+#include "app/device_config.h"
 #include "app/psram.h"
-#include "secrets.h"
-
-#ifndef YOTO_CLIENT_ID
-#error "Define YOTO_CLIENT_ID in main/secrets.h (get one at https://dashboard.yoto.dev/)"
-#endif
 
 static const char *TAG = "yoto";
 
@@ -262,8 +258,13 @@ void yotoClearTokens() {
 
 DeviceCodeResult yotoStartDeviceFlow() {
     DeviceCodeResult res;
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) {
+        ESP_LOGW(TAG, "cannot start device flow: Yoto Client ID not configured");
+        return res;
+    }
 
-    std::string body = "client_id=" + std::string(YOTO_CLIENT_ID) +
+    std::string body = "client_id=" + urlEncode(clientId) +
                        "&scope=" + urlEncode(SCOPES) +
                        "&audience=" + urlEncode(YOTO_AUDIENCE);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/device/code",
@@ -292,9 +293,11 @@ DeviceCodeResult yotoStartDeviceFlow() {
 }
 
 std::string yotoPollDeviceFlow(const std::string &deviceCode) {
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) return "error";
     std::string body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
                        "&device_code=" + deviceCode +
-                       "&client_id=" + std::string(YOTO_CLIENT_ID);
+                       "&client_id=" + urlEncode(clientId);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");
 
@@ -334,8 +337,10 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
 enum class RefreshResult { Success, NetworkError, AuthRejected, OtherError };
 
 static RefreshResult refreshAttempt() {
+    std::string clientId = device_config_client_id();
+    if (clientId.empty()) return RefreshResult::OtherError;
     std::string body = "grant_type=refresh_token"
-                       "&client_id=" + std::string(YOTO_CLIENT_ID) +
+                       "&client_id=" + urlEncode(clientId) +
                        "&refresh_token=" + urlEncode(s_refreshToken);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <unistd.h>
 
+#include "app/device_config.h"
 #include "esp_heap_caps.h"
 #include "fixtures.h"
 #include "host_board.h"
@@ -31,6 +32,7 @@ static void resetEnv(const std::string &sdDir) {
     host_sd_set_root(sdDir);
     host_sd_set_mounted(true);
     sdcache::begin();
+    device_config_init();
     yotoApiInit();
 }
 

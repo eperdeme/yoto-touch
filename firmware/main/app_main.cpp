@@ -4,6 +4,7 @@
 #include "esp_log.h"
 
 #include "app/app_state.h"
+#include "app/device_config.h"
 #include "board/board.h"
 #include "net/net_task.h"
 #include "net/yoto_api.h"
@@ -30,6 +31,8 @@ extern "C" void app_main(void) {
     }
 
     yotoApiInit();
+    device_config_init();
+    board_console_start();
     app_state_init();
 
     ui_init();

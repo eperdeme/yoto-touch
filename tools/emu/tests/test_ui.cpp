@@ -13,6 +13,7 @@
 
 #include "app/app_state.h"
 #include "app/config.h"
+#include "app/device_config.h"
 #include "board/board.h"
 #include "esp_lvgl_port.h"
 #include "fixtures.h"
@@ -53,6 +54,7 @@ static bool setupUiWithFixtures() {
     host_nvs_set_str("yoto_auth", "device", "dev-bedroom");
     host_nvs_set_str("yoto_auth", "dev_name", "Bedroom Yoto");
 
+    device_config_init();
     yotoApiInit();
     app_state_init();
 

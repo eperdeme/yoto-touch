@@ -63,6 +63,7 @@ EMU_SRCS=(
   "$EMU_DIR/host_http.cpp"
   "$EMU_DIR/fixtures.cpp"
   "$MAIN_DIR/app/app_state.cpp"
+  "$MAIN_DIR/app/device_config.cpp"
   "$MAIN_DIR/storage/sd_cache.cpp"
   "$MAIN_DIR/net/yoto_api.cpp"
   "$MAIN_DIR/net/net_task.cpp"

@@ -1,0 +1,81 @@
+name: Deploy Web Installer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-firmware:
+    name: Build ESP32-P4 Firmware
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build esp32p4 binaries (no secrets.h required)
+        run: |
+          cd firmware
+          idf.py set-target esp32p4
+          idf.py build
+      - name: Upload firmware binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32p4-bins
+          path: |
+            firmware/build/bootloader/bootloader.bin
+            firmware/build/partition_table/partition-table.bin
+            firmware/build/ota_data_initial.bin
+            firmware/build/yoto_touch.bin
+          retention-days: 1
+
+  build-site:
+    name: Assemble Web Flasher Bundle
+    needs: build-firmware
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache LVGL v9.6.1
+        uses: actions/cache@v4
+        with:
+          path: tools/emu/.cache/lvgl
+          key: lvgl-v9.6.1
+      - name: Download firmware binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: esp32p4-bins
+          path: _bins
+      - name: Stage firmware binaries for build_web.sh
+        run: |
+          mkdir -p firmware/build/bootloader firmware/build/partition_table
+          cp _bins/bootloader/bootloader.bin           firmware/build/bootloader/bootloader.bin
+          cp _bins/partition_table/partition-table.bin firmware/build/partition_table/partition-table.bin
+          cp _bins/ota_data_initial.bin                firmware/build/ota_data_initial.bin
+          cp _bins/yoto_touch.bin                      firmware/build/yoto_touch.bin
+      - name: Render screenshots, stamp hashes, and validate installer
+        run: SKIP_FIRMWARE_BUILD=1 bash tools/build_web.sh
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build-site
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
