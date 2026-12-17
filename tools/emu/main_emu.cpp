@@ -1,5 +1,5 @@
 // main_emu.cpp — Headless LVGL 9 emulator for yoto-touch (1024x600).
-// Supports --shot <home|grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>
+// Supports --shot <home|grid|detail|player|browse_series|browse_authors|settings|home_autumn|home_christmas|home_daylight|auth_qr|setup|dev> --out <file.ppm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             outPath = argv[++i];
         } else {
-            fprintf(stderr, "Usage: %s --shot <home|grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>\n", argv[0]);
+            fprintf(stderr, "Usage: %s --shot <home|grid|detail|player|browse_series|browse_authors|settings|home_autumn|home_christmas|home_daylight|auth_qr|setup|dev> --out <file.ppm>\n", argv[0]);
             return 1;
         }
     }
@@ -148,6 +148,30 @@ int main(int argc, char **argv) {
             host_step_ms(120);
         } else if (shot == "browse_authors") {
             host_touch_tap(48, 332);  // Authors tab on Navigation Rail
+            host_step_ms(120);
+        } else if (shot == "settings") {
+            host_touch_tap(48, 554);  // Settings cog on Navigation Rail
+            host_step_ms(120);
+        } else if (shot == "home_autumn") {
+            host_touch_tap(48, 554);
+            host_step_ms(80);
+            host_touch_tap(512, 205); // Autumn
+            host_step_ms(80);
+            host_touch_tap(40, 300);  // Close Settings
+            host_step_ms(120);
+        } else if (shot == "home_christmas") {
+            host_touch_tap(48, 554);
+            host_step_ms(80);
+            host_touch_tap(752, 205); // Christmas
+            host_step_ms(80);
+            host_touch_tap(40, 300);  // Close Settings
+            host_step_ms(120);
+        } else if (shot == "home_daylight") {
+            host_touch_tap(48, 554);
+            host_step_ms(80);
+            host_touch_tap(752, 293); // Daylight (row 1, col 2)
+            host_step_ms(80);
+            host_touch_tap(40, 300);  // Close Settings
             host_step_ms(120);
         } else if (shot == "dev") {
             for (int i = 0; i < 5; i++) {

@@ -52,6 +52,7 @@ struct AppState {
     int currentPage = 0;
     int restorePage = 0;
     uint8_t brightness = BL_ACTIVE_DEFAULT;
+    uint8_t themeId = 0;
 
     // Live player state (updated locally on play/pause/stop/vol and from API)
     std::string nowPlayingId;
@@ -74,6 +75,7 @@ void app_state_unlock();
 void app_state_load_ui();
 void app_state_save_ui();
 void app_state_save_brightness();
+void app_state_save_theme();
 void app_state_remember_played(const std::string &cardId);
 int  app_state_recent_rank(const std::string &cardId);
 

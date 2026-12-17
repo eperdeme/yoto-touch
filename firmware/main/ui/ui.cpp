@@ -280,11 +280,12 @@ void ui_show_toast(const std::string &msg, bool isError) {
     lv_obj_set_size(s_toastBox, LV_SIZE_CONTENT, 46);
     lv_obj_set_style_max_width(s_toastBox, 720, 0);
     lv_obj_align(s_toastBox, LV_ALIGN_BOTTOM_MID, 0, -86);
-    lv_obj_set_style_bg_color(s_toastBox, lv_color_hex(theme::kBgBar), 0);
+    const auto &p = theme::current();
+    lv_obj_set_style_bg_color(s_toastBox, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_bg_opa(s_toastBox, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_toastBox, 2, 0);
     lv_obj_set_style_border_color(
-        s_toastBox, lv_color_hex(isError ? theme::kAccentRed : theme::kAccentGreen), 0);
+        s_toastBox, lv_color_hex(isError ? theme::kAccentRed : p.accentPlay), 0);
     lv_obj_set_style_radius(s_toastBox, 23, 0);
     lv_obj_set_style_pad_hor(s_toastBox, 22, 0);
     lv_obj_set_style_pad_ver(s_toastBox, 8, 0);
@@ -297,7 +298,7 @@ void ui_show_toast(const std::string &msg, bool isError) {
     lv_obj_set_style_max_width(lbl, 676, 0);
     lv_obj_set_style_text_font(lbl, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(
-        lbl, lv_color_hex(isError ? theme::kAccentRed : theme::kTextPrimary), 0);
+        lbl, lv_color_hex(isError ? theme::kAccentRed : p.textPrimary), 0);
     lv_obj_center(lbl);
 
     s_toastTimer = lv_timer_create([](lv_timer_t *t) {
@@ -545,6 +546,7 @@ static void uiPollTimerCb(lv_timer_t *) {
 void ui_init() {
     lvgl_port_lock(0);
 
+    theme::set_theme(g_app.themeId);
     lv_obj_t *scr = lv_screen_active();
     ui_grid_create(scr);
     buildBootSplash(scr);

@@ -93,6 +93,12 @@ void app_state_load_ui() {
     if (nvs_get_u8(h, "bl_pct", &bl) == ESP_OK && bl >= 10 && bl <= 100) {
         g_app.brightness = bl;
     }
+    uint8_t th = 0;
+    if (nvs_get_u8(h, "theme", &th) == ESP_OK && th < 6) {
+        g_app.themeId = th;
+    } else {
+        g_app.themeId = 0;
+    }
     nvs_close(h);
 
     // Kid-first landing: if there is play history, open on Recent shelf.
@@ -118,6 +124,14 @@ void app_state_save_brightness() {
     nvs_handle_t h;
     if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "bl_pct", g_app.brightness);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void app_state_save_theme() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "theme", g_app.themeId);
     nvs_commit(h);
     nvs_close(h);
 }

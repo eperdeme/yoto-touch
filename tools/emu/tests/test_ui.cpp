@@ -26,6 +26,7 @@
 #include "storage/sd_cache.h"
 #include "ui/ui.h"
 #include "ui/ui_internal.h"
+#include "ui/ui_theme.h"
 
 static void pumpWithNet(uint32_t ms = 250) {
     for (uint32_t t = 0; t < ms; t += 20) {
@@ -284,6 +285,26 @@ static bool test_player_browse_and_dev_modals() {
     host_step_ms(100);
     host_touch_tap(48, 62);   // Editorial Home tab
     host_step_ms(100);
+
+    // Open kid-safe Settings via bottom-left cog and test live theme switching
+    host_touch_tap(48, 554);  // Settings cog
+    host_step_ms(100);
+    host_touch_tap(512, 205); // Autumn (blacks & oranges)
+    host_step_ms(80);
+    TEST_ASSERT_EQ((int)g_app.themeId, (int)theme::kThemeAutumn);
+    TEST_ASSERT_EQ(theme::current_id(), (int)theme::kThemeAutumn);
+
+    host_touch_tap(752, 205); // Christmas
+    host_step_ms(80);
+    TEST_ASSERT_EQ((int)g_app.themeId, (int)theme::kThemeChristmas);
+
+    host_touch_tap(272, 205); // Midnight
+    host_step_ms(80);
+    TEST_ASSERT_EQ((int)g_app.themeId, (int)theme::kThemeMidnight);
+
+    host_touch_tap(40, 300);  // Dismiss Settings by tapping outside scrim
+    host_step_ms(100);
+
     host_touch_tap(48, 152);  // Back to Library tab
     host_step_ms(100);
 

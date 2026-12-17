@@ -44,14 +44,14 @@ enum NavTab {
 static int s_activeTab = kTabHome;
 
 // Navigation rail
+static lv_obj_t *s_scr = nullptr;
 static lv_obj_t *s_navRail = nullptr;
 static lv_obj_t *s_navBtn[4] = {};
 static lv_obj_t *s_navPill[4] = {};
 static lv_obj_t *s_navIcon[4] = {};
 static lv_obj_t *s_navLbl[4] = {};
-static lv_obj_t *s_railNpBtn = nullptr;
-static lv_obj_t *s_railNpImg = nullptr;
-static lv_obj_t *s_railNpFallback = nullptr;
+static lv_obj_t *s_settingsBtn = nullptr;
+static lv_obj_t *s_settingsIcon = nullptr;
 
 // Top-right status & hidden 5-tap dev trigger
 static lv_obj_t *s_statusLbl = nullptr;
@@ -64,6 +64,7 @@ static lv_obj_t *s_browseView = nullptr;
 
 // Editorial Home widgets
 static const int kHomeSlots = 4;
+static lv_obj_t *s_homeTitle = nullptr;
 static lv_obj_t *s_homeRecentHdr = nullptr;
 static lv_obj_t *s_homeRecentWrap[kHomeSlots] = {};
 static lv_obj_t *s_homeRecentFrame[kHomeSlots] = {};
@@ -73,6 +74,7 @@ static std::string s_homeRecentIds[kHomeSlots];
 
 static lv_obj_t *s_homeSeriesHdr = nullptr;
 static lv_obj_t *s_homeSeeAllBtn = nullptr;
+static lv_obj_t *s_homeSeeAllLbl = nullptr;
 static lv_obj_t *s_homeSeriesWrap[kHomeSlots] = {};
 static lv_obj_t *s_homeSeriesBackImg[kHomeSlots] = {};
 static lv_obj_t *s_homeSeriesFrontImg[kHomeSlots] = {};
@@ -83,17 +85,24 @@ static bool        s_homeRow2IsCards = false;
 
 // Library filter chips & 5x2 frameless grid
 static lv_obj_t *s_allBtn = nullptr;
+static lv_obj_t *s_allLbl = nullptr;
 static lv_obj_t *s_recentBtn = nullptr;
+static lv_obj_t *s_recentLbl = nullptr;
 static lv_obj_t *s_newBtn = nullptr;
+static lv_obj_t *s_newLbl = nullptr;
 static lv_obj_t *s_creativeBtn = nullptr;
+static lv_obj_t *s_creativeLbl = nullptr;
 static lv_obj_t *s_purchasedBtn = nullptr;
+static lv_obj_t *s_purchasedLbl = nullptr;
 static lv_obj_t *s_podcastsBtn = nullptr;
+static lv_obj_t *s_podcastsLbl = nullptr;
 static lv_obj_t *s_filterChip = nullptr;
 static lv_obj_t *s_filterChipLbl = nullptr;
 
 static lv_obj_t *s_grid = nullptr;
 static lv_obj_t *s_emptyBox = nullptr;
 static lv_obj_t *s_emptyLbl = nullptr;
+static lv_obj_t *s_showAllBtn = nullptr;
 static lv_obj_t *s_slotFrame[PAGE_SIZE] = {};
 static lv_obj_t *s_slotImg[PAGE_SIZE] = {};
 static lv_obj_t *s_slotBadge[PAGE_SIZE] = {};
@@ -119,15 +128,20 @@ static std::vector<lv_obj_t *>   s_browseLeftImgs;
 static std::vector<lv_obj_t *>   s_browseRightImgs;
 
 // Bottom dock & Floating Mini-Player
+static lv_obj_t *s_botDock = nullptr;
 static lv_obj_t *s_libBotControls = nullptr;
 static lv_obj_t *s_prevBtn = nullptr;
+static lv_obj_t *s_prevLbl = nullptr;
 static lv_obj_t *s_nextBtn = nullptr;
+static lv_obj_t *s_nextLbl = nullptr;
 static lv_obj_t *s_sortBtn = nullptr;
 static lv_obj_t *s_sortLbl = nullptr;
 static lv_obj_t *s_pageDotsRow = nullptr;
 
 static lv_obj_t *s_npPill = nullptr;
 static lv_obj_t *s_npImg = nullptr;
+static lv_obj_t *s_npIdleBadge = nullptr;
+static lv_obj_t *s_npIdleIcon = nullptr;
 static lv_obj_t *s_npDot = nullptr;
 static lv_obj_t *s_npTitleLbl = nullptr;
 static lv_obj_t *s_npPlayerLbl = nullptr;
@@ -166,13 +180,13 @@ static void animateGridIn(int dir) {
 
 static void resetBtnColorCb(lv_timer_t *t) {
     lv_obj_t *b = (lv_obj_t *)lv_timer_get_user_data(t);
-    if (b) lv_obj_set_style_bg_color(b, lv_color_hex(theme::kBgElevated), 0);
+    if (b) lv_obj_set_style_bg_color(b, lv_color_hex(theme::current().bgElevated), 0);
     lv_timer_delete(t);
 }
 
 static void flashBtn(lv_obj_t *b) {
     if (!b) return;
-    lv_obj_set_style_bg_color(b, lv_color_hex(theme::kAccentBlue), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(theme::current().accentPrimary), 0);
     lv_timer_t *t = lv_timer_create(resetBtnColorCb, 160, b);
     lv_timer_set_repeat_count(t, 1);
 }
@@ -193,7 +207,6 @@ void ui_grid_detach_cover_dsc(const lv_image_dsc_t *dsc) {
     for (lv_obj_t *img : s_browseLeftImgs) detachIfMatch(img);
     for (lv_obj_t *img : s_browseRightImgs) detachIfMatch(img);
     detachIfMatch(s_npImg);
-    detachIfMatch(s_railNpImg);
     ui_modals_detach_cover_dsc(dsc);
     lv_image_cache_drop(dsc);
 }
@@ -215,24 +228,26 @@ static bool isRailEnabledForView() {
 }
 
 static void updateTileActiveBorders() {
+    const auto &p = theme::current();
     for (int i = 0; i < PAGE_SIZE; i++) {
         if (!s_slotFrame[i]) continue;
         bool playing = !g_app.nowPlayingId.empty() && s_slotId[i] == g_app.nowPlayingId;
         lv_obj_set_style_border_color(
-            s_slotFrame[i], lv_color_hex(playing ? theme::kAccentGreen : theme::kBgCanvas), 0);
+            s_slotFrame[i], lv_color_hex(playing ? p.accentPlay : p.bgCanvas), 0);
         lv_obj_set_style_border_opa(s_slotFrame[i], playing ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
     for (int i = 0; i < kHomeSlots; i++) {
         if (!s_homeRecentFrame[i]) continue;
         bool playing = !g_app.nowPlayingId.empty() && s_homeRecentIds[i] == g_app.nowPlayingId;
         lv_obj_set_style_border_color(
-            s_homeRecentFrame[i], lv_color_hex(playing ? theme::kAccentGreen : theme::kBgCanvas), 0);
+            s_homeRecentFrame[i], lv_color_hex(playing ? p.accentPlay : p.bgCanvas), 0);
         lv_obj_set_style_border_opa(s_homeRecentFrame[i], playing ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
 }
 
 static void updateRailAppearance() {
     if (!s_rail) return;
+    const auto &p = theme::current();
     bool enabled = isRailEnabledForView();
     lv_obj_set_hidden(s_rail, !enabled);
     if (!enabled) return;
@@ -248,11 +263,12 @@ static void updateRailAppearance() {
         if (!s_railLetters[i]) continue;
         lv_obj_set_style_text_color(
             s_railLetters[i],
-            lv_color_hex(present[i] ? theme::kTextPrimary : 0x3A4659), 0);
+            lv_color_hex(present[i] ? p.textPrimary : p.textDim), 0);
     }
 }
 
 static void updatePaginationWidgets() {
+    const auto &p = theme::current();
     int maxP = app_state_max_page();
     bool hasPrev = g_app.currentPage > 0;
     bool hasNext = g_app.currentPage + 1 < maxP;
@@ -276,7 +292,7 @@ static void updatePaginationWidgets() {
             lv_obj_set_style_border_width(dot, 0, 0);
             lv_obj_set_style_pad_all(dot, 0, 0);
             lv_obj_set_style_bg_color(
-                dot, lv_color_hex(active ? theme::kAccentBlue : theme::kBorderMuted), 0);
+                dot, lv_color_hex(active ? p.accentPrimary : p.borderMuted), 0);
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
             lv_obj_set_scrollable(dot, false);
             lv_obj_set_clickable(dot, false);
@@ -285,7 +301,7 @@ static void updatePaginationWidgets() {
         lv_obj_t *lbl = lv_label_create(s_pageDotsRow);
         lv_label_set_text_fmt(lbl, "%d / %d", g_app.currentPage + 1, maxP);
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(theme::kTextMuted), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(p.textMuted), 0);
     }
 }
 
@@ -487,7 +503,7 @@ static void populateBrowseRightPane() {
         lv_obj_set_size(lbl, 180, 38);
         lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(theme::kTextPrimary), 0);
+        lv_obj_set_style_text_color(lbl, lv_color_hex(theme::current().textPrimary), 0);
         lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, -2);
 
         lv_obj_add_event_cb(tile, [](lv_event_t *e) {
@@ -510,6 +526,7 @@ static void populateBrowseRightPane() {
 
 static void refreshBrowseLeftHighlight() {
     if (!s_browseLeftList) return;
+    const auto &p = theme::current();
     bool authorsMode = (s_activeTab == kTabAuthors);
     uint32_t cnt = lv_obj_get_child_count(s_browseLeftList);
     for (uint32_t i = 0; i < cnt; i++) {
@@ -517,14 +534,26 @@ static void refreshBrowseLeftHighlight() {
         if (!row) continue;
         bool sel = ((int)i == s_browseSelectedIdx);
         lv_obj_set_style_bg_color(
-            row, lv_color_hex(sel ? (authorsMode ? theme::kAccentBlue : theme::kAccentPurple)
-                                  : theme::kBgCard),
+            row, lv_color_hex(sel ? (authorsMode ? p.accentPrimary : p.accentSecondary)
+                                  : p.bgCard),
             0);
+        lv_obj_t *nl = lv_obj_get_child(row, 1);
+        lv_obj_t *sl = lv_obj_get_child(row, 2);
+        if (nl) {
+            lv_obj_set_style_text_color(
+                nl, sel ? lv_color_white() : lv_color_hex(p.textPrimary), 0);
+        }
+        if (sl) {
+            lv_obj_set_style_text_color(
+                sl, sel ? lv_color_white() : lv_color_hex(p.textMuted), 0);
+            lv_obj_set_style_text_opa(sl, sel ? LV_OPA_80 : LV_OPA_COVER, 0);
+        }
     }
 }
 
 static void refreshBrowseView() {
     if (!s_browseLeftList) return;
+    const auto &p = theme::current();
     s_browseLeftImgs.clear();
     lv_obj_clean(s_browseLeftList);
 
@@ -533,7 +562,7 @@ static void refreshBrowseView() {
     auto addLeftRow = [&](size_t idx, const std::string &title, int count, const std::string &thumbId) {
         lv_obj_t *b = lv_button_create(s_browseLeftList);
         lv_obj_set_size(b, LV_PCT(100), 60);
-        lv_obj_set_style_bg_color(b, lv_color_hex(theme::kBgCard), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(p.bgCard), 0);
         lv_obj_set_style_radius(b, 12, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
         lv_obj_set_style_pad_all(b, 8, 0);
@@ -553,7 +582,7 @@ static void refreshBrowseView() {
         lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(nl, 198);
         lv_obj_set_style_text_font(nl, &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_color(nl, lv_color_white(), 0);
+        lv_obj_set_style_text_color(nl, lv_color_hex(p.textPrimary), 0);
         lv_obj_align(nl, LV_ALIGN_TOP_LEFT, 54, 4);
         lv_obj_set_clickable(nl, false);
 
@@ -561,8 +590,7 @@ static void refreshBrowseView() {
         lv_label_set_text_fmt(sl, "%d %s", count, count == 1 ? "book" : "books");
         lv_obj_set_width(sl, 198);
         lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(sl, lv_color_hex(theme::kTextPrimary), 0);
-        lv_obj_set_style_text_opa(sl, LV_OPA_70, 0);
+        lv_obj_set_style_text_color(sl, lv_color_hex(p.textMuted), 0);
         lv_obj_align(sl, LV_ALIGN_BOTTOM_LEFT, 54, -4);
         lv_obj_set_clickable(sl, false);
 
@@ -619,21 +647,22 @@ static void refreshBrowseView() {
 // ---------- Tab Switching & Public Render API ----------
 
 static void updateNavRailAppearance() {
+    const auto &p = theme::current();
     for (int i = 0; i < 4; i++) {
         bool act = (i == s_activeTab);
         if (s_navPill[i]) {
-            lv_obj_set_style_bg_color(s_navPill[i], lv_color_hex(theme::kAccentBlue), 0);
+            lv_obj_set_style_bg_color(s_navPill[i], lv_color_hex(p.accentPrimary), 0);
             lv_obj_set_style_bg_opa(s_navPill[i], act ? LV_OPA_30 : LV_OPA_TRANSP, 0);
             lv_obj_set_style_border_width(s_navPill[i], act ? 1 : 0, 0);
-            lv_obj_set_style_border_color(s_navPill[i], lv_color_hex(theme::kAccentBlue), 0);
+            lv_obj_set_style_border_color(s_navPill[i], lv_color_hex(p.accentPrimary), 0);
         }
         if (s_navIcon[i]) {
             lv_obj_set_style_text_color(
-                s_navIcon[i], lv_color_hex(act ? 0x93C5FDu : theme::kTextMuted), 0);
+                s_navIcon[i], lv_color_hex(act ? p.accentPrimary : p.textMuted), 0);
         }
         if (s_navLbl[i]) {
             lv_obj_set_style_text_color(
-                s_navLbl[i], lv_color_hex(act ? theme::kTextPrimary : theme::kTextMuted), 0);
+                s_navLbl[i], lv_color_hex(act ? p.textPrimary : p.textMuted), 0);
         }
     }
 }
@@ -797,21 +826,24 @@ void ui_grid_apply_view(int targetPage) {
 }
 
 void ui_grid_update_filter_buttons() {
-    auto styleBtn = [](lv_obj_t *b, bool active, uint32_t activeCol) {
-        if (!b) return;
-        lv_obj_set_style_bg_color(b, lv_color_hex(active ? activeCol : theme::kBgElevated), 0);
+    const auto &p = theme::current();
+    auto styleBtn = [&](lv_obj_t *b, lv_obj_t *lbl, bool active, uint32_t activeCol) {
+        if (b) lv_obj_set_style_bg_color(b, lv_color_hex(active ? activeCol : p.bgElevated), 0);
+        if (lbl) lv_obj_set_style_text_color(
+            lbl, active ? lv_color_white() : lv_color_hex(p.textPrimary), 0);
     };
 
     bool isAll = g_app.currentSource.empty() && g_app.currentAuthor.empty() && g_app.currentSeries.empty();
-    styleBtn(s_allBtn, isAll, theme::kAccentBlue);
-    styleBtn(s_recentBtn, g_app.currentSource == "recent", theme::kAccentPurple);
-    styleBtn(s_newBtn, g_app.currentSource == "new", theme::kAccentAmber);
-    styleBtn(s_creativeBtn, g_app.currentSource == "creative", theme::kAccentGreen);
-    styleBtn(s_purchasedBtn, g_app.currentSource == "purchased", theme::kAccentBlue);
-    styleBtn(s_podcastsBtn, g_app.currentSource == "podcasts", theme::kAccentAmber);
+    styleBtn(s_allBtn,       s_allLbl,       isAll,                               p.accentPrimary);
+    styleBtn(s_recentBtn,    s_recentLbl,    g_app.currentSource == "recent",     p.accentSecondary);
+    styleBtn(s_newBtn,       s_newLbl,       g_app.currentSource == "new",        theme::kAccentAmber);
+    styleBtn(s_creativeBtn,  s_creativeLbl,  g_app.currentSource == "creative",   p.accentPlay);
+    styleBtn(s_purchasedBtn, s_purchasedLbl, g_app.currentSource == "purchased",  p.accentPrimary);
+    styleBtn(s_podcastsBtn,  s_podcastsLbl,  g_app.currentSource == "podcasts",   theme::kAccentAmber);
 
     bool browsingFilter = !g_app.currentSeries.empty() || !g_app.currentAuthor.empty();
     if (s_filterChip && s_filterChipLbl) {
+        lv_obj_set_style_bg_color(s_filterChip, lv_color_hex(p.accentSecondary), 0);
         if (browsingFilter) {
             std::string txt = !g_app.currentSeries.empty() ? g_app.currentSeries : g_app.currentAuthor;
             txt += "  " LV_SYMBOL_CLOSE;
@@ -839,75 +871,160 @@ void ui_grid_update_filter_buttons() {
 }
 
 void ui_grid_update_now_playing() {
+    const auto &p = theme::current();
     updateTileActiveBorders();
 
+    bool hasCard = !g_app.nowPlayingId.empty();
+    std::string dev = yotoGetDeviceName();
+    if (dev.empty()) dev = "Yoto Player";
+
     if (s_npTitleLbl) {
-        if (!g_app.nowPlayingTitle.empty()) {
-            lv_label_set_text(s_npTitleLbl, g_app.nowPlayingTitle.c_str());
-        } else if (!g_app.nowPlayingId.empty()) {
-            std::string t = app_state_title_for_id(g_app.nowPlayingId);
-            lv_label_set_text(s_npTitleLbl, t.empty() ? "Playing" : t.c_str());
+        if (hasCard) {
+            if (!g_app.nowPlayingTitle.empty()) {
+                lv_label_set_text(s_npTitleLbl, g_app.nowPlayingTitle.c_str());
+            } else {
+                std::string t = app_state_title_for_id(g_app.nowPlayingId);
+                lv_label_set_text(s_npTitleLbl, t.empty() ? "Playing" : t.c_str());
+            }
         } else {
-            lv_label_set_text(s_npTitleLbl, "Tap to control player");
+            lv_label_set_text(s_npTitleLbl, dev.c_str());
         }
     }
 
     if (s_npPlayerLbl) {
-        std::string dev = yotoGetDeviceName();
-        if (dev.empty()) dev = "Yoto Player";
+        std::string sub;
         if (!board_wifi_connected()) {
-            dev += " - Offline";
+            sub = hasCard ? (dev + " - Offline") : "Offline";
         } else if (!g_app.deviceOnline) {
-            dev += " - Standby";
+            sub = hasCard ? (dev + " - Standby") : "Standby";
         } else if (g_app.batteryLevel >= 0) {
-            char bbuf[24];
-            snprintf(bbuf, sizeof(bbuf), "  (%d%%)", g_app.batteryLevel);
-            dev += bbuf;
+            char bbuf[32];
+            if (hasCard) snprintf(bbuf, sizeof(bbuf), "  (%d%%)", g_app.batteryLevel);
+            else         snprintf(bbuf, sizeof(bbuf), "Ready  (%d%%)", g_app.batteryLevel);
+            sub = hasCard ? (dev + bbuf) : std::string(bbuf);
+        } else {
+            sub = hasCard ? dev : "Ready";
         }
-        lv_label_set_text(s_npPlayerLbl, dev.c_str());
+        lv_label_set_text(s_npPlayerLbl, sub.c_str());
     }
 
     if (s_npDot) {
-        uint32_t col = theme::kTextDim;
+        uint32_t col = p.textDim;
         if (board_wifi_connected()) {
-            col = g_app.deviceOnline ? theme::kAccentGreen : theme::kAccentAmber;
+            col = g_app.deviceOnline ? p.accentPlay : theme::kAccentAmber;
         }
         lv_obj_set_style_bg_color(s_npDot, lv_color_hex(col), 0);
     }
 
     if (s_npPlayPauseBtn && s_npPlayPauseLbl) {
-        if (!g_app.nowPlayingId.empty()) {
+        if (hasCard) {
             lv_obj_set_hidden(s_npPlayPauseBtn, false);
             lv_label_set_text(s_npPlayPauseLbl, g_app.isPlaying ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
             lv_obj_set_style_bg_color(
                 s_npPlayPauseBtn,
-                lv_color_hex(g_app.isPlaying ? theme::kBgElevated : theme::kAccentGreen), 0);
+                lv_color_hex(g_app.isPlaying ? p.bgElevated : p.accentPlay), 0);
+            lv_obj_set_style_text_color(
+                s_npPlayPauseLbl,
+                g_app.isPlaying ? lv_color_hex(p.textPrimary) : lv_color_white(), 0);
         } else {
             lv_obj_set_hidden(s_npPlayPauseBtn, true);
         }
     }
 
-    const lv_image_dsc_t *dsc = !g_app.nowPlayingId.empty()
-                                    ? cover_cache_get_dsc(g_app.nowPlayingId)
-                                    : nullptr;
+    const lv_image_dsc_t *dsc = hasCard ? cover_cache_get_dsc(g_app.nowPlayingId) : nullptr;
     if (s_npImg) {
         lv_image_set_src(s_npImg, dsc);
+        lv_obj_set_hidden(s_npImg, dsc == nullptr);
     }
-    if (s_railNpImg) {
-        lv_image_set_src(s_railNpImg, dsc);
-        lv_obj_set_hidden(s_railNpImg, dsc == nullptr);
+    if (s_npIdleBadge) {
+        lv_obj_set_hidden(s_npIdleBadge, dsc != nullptr);
     }
-    if (s_railNpFallback) {
-        lv_obj_set_hidden(s_railNpFallback, dsc != nullptr);
+}
+
+void ui_grid_apply_theme() {
+    const auto &p = theme::current();
+    if (s_scr) lv_obj_set_style_bg_color(s_scr, lv_color_hex(p.bgCanvas), 0);
+    if (s_navRail) {
+        lv_obj_set_style_bg_color(s_navRail, lv_color_hex(p.bgBar), 0);
+        lv_obj_set_style_border_color(s_navRail, lv_color_hex(p.borderMuted), 0);
     }
-    if (s_railNpBtn) {
-        bool active = !g_app.nowPlayingId.empty();
-        lv_obj_set_style_border_color(
-            s_railNpBtn,
-            lv_color_hex(active ? (g_app.isPlaying ? theme::kAccentGreen : theme::kAccentAmber)
-                                : theme::kBorderMuted),
-            0);
+    if (s_settingsBtn) {
+        lv_obj_set_style_bg_color(s_settingsBtn, lv_color_hex(p.bgCard), 0);
+        lv_obj_set_style_border_color(s_settingsBtn, lv_color_hex(p.borderMuted), 0);
     }
+    if (s_settingsIcon) {
+        lv_obj_set_style_text_color(s_settingsIcon, lv_color_hex(p.textMuted), 0);
+    }
+    updateNavRailAppearance();
+
+    if (s_homeTitle)     lv_obj_set_style_text_color(s_homeTitle, lv_color_hex(p.textPrimary), 0);
+    if (s_homeRecentHdr) lv_obj_set_style_text_color(s_homeRecentHdr, lv_color_hex(p.textMuted), 0);
+    if (s_homeSeriesHdr) lv_obj_set_style_text_color(s_homeSeriesHdr, lv_color_hex(p.textMuted), 0);
+    if (s_homeSeeAllBtn) lv_obj_set_style_bg_color(s_homeSeeAllBtn, lv_color_hex(p.bgElevated), 0);
+    if (s_homeSeeAllLbl) lv_obj_set_style_text_color(s_homeSeeAllLbl, lv_color_hex(p.textPrimary), 0);
+    for (int i = 0; i < kHomeSlots; i++) {
+        if (s_homeRecentImg[i]) lv_obj_set_style_bg_color(s_homeRecentImg[i], lv_color_hex(p.bgElevated), 0);
+        if (s_homeRecentLbl[i]) lv_obj_set_style_text_color(s_homeRecentLbl[i], lv_color_hex(p.textPrimary), 0);
+        if (s_homeSeriesWrap[i]) {
+            lv_obj_set_style_bg_color(s_homeSeriesWrap[i], lv_color_hex(p.bgCard), 0);
+            lv_obj_set_style_border_color(s_homeSeriesWrap[i], lv_color_hex(p.borderMuted), 0);
+            lv_obj_set_style_border_color(s_homeSeriesWrap[i], lv_color_hex(p.accentSecondary), LV_STATE_PRESSED);
+        }
+        if (s_homeSeriesFrontImg[i]) lv_obj_set_style_bg_color(s_homeSeriesFrontImg[i], lv_color_hex(p.bgElevated), 0);
+        if (s_homeSeriesTitle[i])    lv_obj_set_style_text_color(s_homeSeriesTitle[i], lv_color_hex(p.textPrimary), 0);
+        if (s_homeSeriesSub[i])      lv_obj_set_style_text_color(s_homeSeriesSub[i], lv_color_hex(p.textMuted), 0);
+    }
+
+    for (int i = 0; i < PAGE_SIZE; i++) {
+        if (s_slotImg[i]) lv_obj_set_style_bg_color(s_slotImg[i], lv_color_hex(p.bgElevated), 0);
+        if (s_slotLbl[i]) lv_obj_set_style_text_color(s_slotLbl[i], lv_color_hex(p.textPrimary), 0);
+    }
+    if (s_emptyBox) {
+        lv_obj_set_style_bg_color(s_emptyBox, lv_color_hex(p.bgBar), 0);
+        lv_obj_set_style_border_color(s_emptyBox, lv_color_hex(p.borderMuted), 0);
+    }
+    if (s_emptyLbl)   lv_obj_set_style_text_color(s_emptyLbl, lv_color_hex(p.textPrimary), 0);
+    if (s_showAllBtn) lv_obj_set_style_bg_color(s_showAllBtn, lv_color_hex(p.accentPrimary), 0);
+    if (s_railBubble) {
+        lv_obj_set_style_bg_color(s_railBubble, lv_color_hex(p.accentPrimary), 0);
+        lv_obj_set_style_border_color(s_railBubble, lv_color_hex(p.accentPrimary), 0);
+    }
+
+    if (s_browseLeftList) {
+        lv_obj_set_style_bg_color(s_browseLeftList, lv_color_hex(p.bgBar), 0);
+        lv_obj_set_style_border_color(s_browseLeftList, lv_color_hex(p.borderMuted), 0);
+    }
+    if (s_browseRightTitle) lv_obj_set_style_text_color(s_browseRightTitle, lv_color_hex(p.textPrimary), 0);
+    if (s_browseRightFilterBtn) lv_obj_set_style_bg_color(s_browseRightFilterBtn, lv_color_hex(p.accentPrimary), 0);
+    refreshBrowseView();
+
+    if (s_botDock) lv_obj_set_style_bg_color(s_botDock, lv_color_hex(p.bgCanvas), 0);
+    if (s_sortBtn) {
+        lv_obj_set_style_bg_color(s_sortBtn, lv_color_hex(p.bgElevated), 0);
+        lv_obj_set_style_border_color(s_sortBtn, lv_color_hex(p.borderMuted), 0);
+    }
+    if (s_sortLbl)  lv_obj_set_style_text_color(s_sortLbl, lv_color_hex(p.textPrimary), 0);
+    if (s_prevBtn)  lv_obj_set_style_bg_color(s_prevBtn, lv_color_hex(p.bgElevated), 0);
+    if (s_prevLbl)  lv_obj_set_style_text_color(s_prevLbl, lv_color_hex(p.textPrimary), 0);
+    if (s_nextBtn)  lv_obj_set_style_bg_color(s_nextBtn, lv_color_hex(p.bgElevated), 0);
+    if (s_nextLbl)  lv_obj_set_style_text_color(s_nextLbl, lv_color_hex(p.textPrimary), 0);
+
+    if (s_npPill) {
+        lv_obj_set_style_bg_color(s_npPill, lv_color_hex(p.bgBar), 0);
+        lv_obj_set_style_border_color(s_npPill, lv_color_hex(p.borderMuted), 0);
+    }
+    if (s_npImg)       lv_obj_set_style_bg_color(s_npImg, lv_color_hex(p.bgCard), 0);
+    if (s_npIdleBadge) lv_obj_set_style_bg_color(s_npIdleBadge, lv_color_hex(p.bgElevated), 0);
+    if (s_npIdleIcon)  lv_obj_set_style_text_color(s_npIdleIcon, lv_color_hex(p.textMuted), 0);
+    if (s_npTitleLbl)  lv_obj_set_style_text_color(s_npTitleLbl, lv_color_hex(p.textPrimary), 0);
+    if (s_npPlayerLbl) lv_obj_set_style_text_color(s_npPlayerLbl, lv_color_hex(p.textMuted), 0);
+    if (s_statusLbl)   lv_obj_set_style_text_color(s_statusLbl, lv_color_hex(p.textMuted), 0);
+
+    ui_grid_update_filter_buttons();
+    updateTileActiveBorders();
+    updatePaginationWidgets();
+    updateRailAppearance();
+    ui_grid_update_now_playing();
 }
 
 void ui_grid_set_status(const char *text) {
@@ -1086,10 +1203,12 @@ static void onQuickPlayPause(lv_event_t *) {
 }
 
 static lv_obj_t *makeFilterChip(lv_obj_t *parent, const char *text,
-                                lv_event_cb_t cb, void *userData = nullptr) {
+                                lv_event_cb_t cb, lv_obj_t **outLbl = nullptr,
+                                void *userData = nullptr) {
+    const auto &p = theme::current();
     lv_obj_t *b = lv_button_create(parent);
     lv_obj_set_size(b, LV_SIZE_CONTENT, 38);
-    lv_obj_set_style_bg_color(b, lv_color_hex(theme::kBgElevated), 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(p.bgElevated), 0);
     lv_obj_set_style_radius(b, 19, 0);
     lv_obj_set_style_border_width(b, 0, 0);
     lv_obj_set_style_shadow_width(b, 0, 0);
@@ -1100,15 +1219,18 @@ static lv_obj_t *makeFilterChip(lv_obj_t *parent, const char *text,
     lv_obj_t *l = lv_label_create(b);
     lv_label_set_text(l, text);
     lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(l, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(p.textPrimary), 0);
     lv_obj_center(l);
+    if (outLbl) *outLbl = l;
     return b;
 }
 
 // ---------- Construction ----------
 
 void ui_grid_create(lv_obj_t *scr) {
-    lv_obj_set_style_bg_color(scr, lv_color_hex(theme::kBgCanvas), 0);
+    s_scr = scr;
+    const auto &p = theme::current();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(p.bgCanvas), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_set_scrollable(scr, false);
     lv_obj_set_style_pad_all(scr, 0, 0);
@@ -1117,12 +1239,12 @@ void ui_grid_create(lv_obj_t *scr) {
     s_navRail = lv_obj_create(scr);
     lv_obj_set_size(s_navRail, kNavRailW, BOARD_LCD_V_RES);
     lv_obj_align(s_navRail, LV_ALIGN_TOP_LEFT, 0, 0);
-    lv_obj_set_style_bg_color(s_navRail, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_color(s_navRail, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_bg_opa(s_navRail, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_navRail, 0, 0);
     lv_obj_set_style_border_width(s_navRail, 1, 0);
     lv_obj_set_style_border_side(s_navRail, LV_BORDER_SIDE_RIGHT, 0);
-    lv_obj_set_style_border_color(s_navRail, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_border_color(s_navRail, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_pad_all(s_navRail, 0, 0);
     lv_obj_set_scrollable(s_navRail, false);
 
@@ -1175,31 +1297,23 @@ void ui_grid_create(lv_obj_t *scr) {
         s_navLbl[i]  = lbl;
     }
 
-    s_railNpBtn = lv_button_create(s_navRail);
-    lv_obj_set_size(s_railNpBtn, 52, 52);
-    lv_obj_align(s_railNpBtn, LV_ALIGN_BOTTOM_MID, 0, -20);
-    lv_obj_set_style_radius(s_railNpBtn, 26, 0);
-    lv_obj_set_style_bg_color(s_railNpBtn, lv_color_hex(theme::kBgCard), 0);
-    lv_obj_set_style_border_width(s_railNpBtn, 2, 0);
-    lv_obj_set_style_border_color(s_railNpBtn, lv_color_hex(theme::kBorderMuted), 0);
-    lv_obj_set_style_shadow_width(s_railNpBtn, 0, 0);
-    lv_obj_set_style_pad_all(s_railNpBtn, 0, 0);
-    lv_obj_set_style_clip_corner(s_railNpBtn, true, 0);
-    lv_obj_add_event_cb(s_railNpBtn, [](lv_event_t *) { ui_modals_open_player(); }, LV_EVENT_CLICKED, nullptr);
+    s_settingsBtn = lv_button_create(s_navRail);
+    lv_obj_set_size(s_settingsBtn, 52, 52);
+    lv_obj_align(s_settingsBtn, LV_ALIGN_BOTTOM_MID, 0, -20);
+    lv_obj_set_style_radius(s_settingsBtn, 26, 0);
+    lv_obj_set_style_bg_color(s_settingsBtn, lv_color_hex(p.bgCard), 0);
+    lv_obj_set_style_border_width(s_settingsBtn, 1, 0);
+    lv_obj_set_style_border_color(s_settingsBtn, lv_color_hex(p.borderMuted), 0);
+    lv_obj_set_style_shadow_width(s_settingsBtn, 0, 0);
+    lv_obj_set_style_pad_all(s_settingsBtn, 0, 0);
+    lv_obj_add_event_cb(s_settingsBtn, [](lv_event_t *) { ui_modals_open_settings(); }, LV_EVENT_CLICKED, nullptr);
 
-    s_railNpImg = lv_image_create(s_railNpBtn);
-    lv_obj_set_size(s_railNpImg, 48, 48);
-    lv_image_set_scale(s_railNpImg, 48 * 256 / THUMB_SIZE);
-    lv_obj_center(s_railNpImg);
-    lv_obj_set_clickable(s_railNpImg, false);
-    lv_obj_set_hidden(s_railNpImg, true);
-
-    s_railNpFallback = lv_label_create(s_railNpBtn);
-    lv_label_set_text(s_railNpFallback, LV_SYMBOL_AUDIO);
-    lv_obj_set_style_text_font(s_railNpFallback, &lv_font_montserrat_18, 0);
-    lv_obj_set_style_text_color(s_railNpFallback, lv_color_hex(theme::kTextMuted), 0);
-    lv_obj_center(s_railNpFallback);
-    lv_obj_set_clickable(s_railNpFallback, false);
+    s_settingsIcon = lv_label_create(s_settingsBtn);
+    lv_label_set_text(s_settingsIcon, LV_SYMBOL_SETTINGS);
+    lv_obj_set_style_text_font(s_settingsIcon, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(s_settingsIcon, lv_color_hex(p.textMuted), 0);
+    lv_obj_center(s_settingsIcon);
+    lv_obj_set_clickable(s_settingsIcon, false);
 
     // ---- 2. Editorial Home View (928 x 524) ----
     s_homeView = lv_obj_create(scr);
@@ -1210,11 +1324,11 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_style_pad_all(s_homeView, 0, 0);
     lv_obj_set_scrollable(s_homeView, false);
 
-    lv_obj_t *homeTitle = lv_label_create(s_homeView);
-    lv_label_set_text(homeTitle, "Home");
-    lv_obj_set_pos(homeTitle, 20, 14);
-    lv_obj_set_style_text_font(homeTitle, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(homeTitle, lv_color_white(), 0);
+    s_homeTitle = lv_label_create(s_homeView);
+    lv_label_set_text(s_homeTitle, "Home");
+    lv_obj_set_pos(s_homeTitle, 20, 14);
+    lv_obj_set_style_text_font(s_homeTitle, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(s_homeTitle, lv_color_hex(p.textPrimary), 0);
 
     s_homeRecentHdr = lv_label_create(s_homeView);
     lv_label_set_text(s_homeRecentHdr, "Jump Back In");
@@ -1292,17 +1406,17 @@ void ui_grid_create(lv_obj_t *scr) {
     s_homeSeeAllBtn = lv_button_create(s_homeView);
     lv_obj_set_size(s_homeSeeAllBtn, 108, 30);
     lv_obj_set_pos(s_homeSeeAllBtn, 800, 296);
-    lv_obj_set_style_bg_color(s_homeSeeAllBtn, lv_color_hex(theme::kBgElevated), 0);
+    lv_obj_set_style_bg_color(s_homeSeeAllBtn, lv_color_hex(p.bgElevated), 0);
     lv_obj_set_style_radius(s_homeSeeAllBtn, 15, 0);
     lv_obj_set_style_shadow_width(s_homeSeeAllBtn, 0, 0);
     lv_obj_add_event_cb(s_homeSeeAllBtn, [](lv_event_t *) {
         ui_grid_show_tab(s_homeRow2IsCards ? kTabLibrary : kTabSeries);
     }, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *seeLbl = lv_label_create(s_homeSeeAllBtn);
-    lv_label_set_text(seeLbl, "See All  " LV_SYMBOL_RIGHT);
-    lv_obj_set_style_text_font(seeLbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(seeLbl, lv_color_hex(theme::kTextPrimary), 0);
-    lv_obj_center(seeLbl);
+    s_homeSeeAllLbl = lv_label_create(s_homeSeeAllBtn);
+    lv_label_set_text(s_homeSeeAllLbl, "See All  " LV_SYMBOL_RIGHT);
+    lv_obj_set_style_text_font(s_homeSeeAllLbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_homeSeeAllLbl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_center(s_homeSeeAllLbl);
 
     for (int i = 0; i < kHomeSlots; i++) {
         lv_obj_t *card = lv_obj_create(s_homeView);
@@ -1401,12 +1515,12 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_flex_align(chipBar, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollable(chipBar, false);
 
-    s_allBtn       = makeFilterChip(chipBar, "All", onAllFilterClick);
-    s_recentBtn    = makeFilterChip(chipBar, LV_SYMBOL_PLAY " Recent", [](lv_event_t *) { toggleSource("recent"); });
-    s_newBtn       = makeFilterChip(chipBar, LV_SYMBOL_PLUS " New", [](lv_event_t *) { toggleSource("new"); });
-    s_creativeBtn  = makeFilterChip(chipBar, LV_SYMBOL_EDIT " Creative", [](lv_event_t *) { toggleSource("creative"); });
-    s_purchasedBtn = makeFilterChip(chipBar, "Purchased", [](lv_event_t *) { toggleSource("purchased"); });
-    s_podcastsBtn  = makeFilterChip(chipBar, LV_SYMBOL_AUDIO " Podcasts", [](lv_event_t *) { toggleSource("podcasts"); });
+    s_allBtn       = makeFilterChip(chipBar, "All", onAllFilterClick, &s_allLbl);
+    s_recentBtn    = makeFilterChip(chipBar, LV_SYMBOL_PLAY " Recent", [](lv_event_t *) { toggleSource("recent"); }, &s_recentLbl);
+    s_newBtn       = makeFilterChip(chipBar, LV_SYMBOL_PLUS " New", [](lv_event_t *) { toggleSource("new"); }, &s_newLbl);
+    s_creativeBtn  = makeFilterChip(chipBar, LV_SYMBOL_EDIT " Creative", [](lv_event_t *) { toggleSource("creative"); }, &s_creativeLbl);
+    s_purchasedBtn = makeFilterChip(chipBar, "Purchased", [](lv_event_t *) { toggleSource("purchased"); }, &s_purchasedLbl);
+    s_podcastsBtn  = makeFilterChip(chipBar, LV_SYMBOL_AUDIO " Podcasts", [](lv_event_t *) { toggleSource("podcasts"); }, &s_podcastsLbl);
 
     s_filterChip = lv_button_create(chipBar);
     lv_obj_set_size(s_filterChip, LV_SIZE_CONTENT, 38);
@@ -1551,16 +1665,17 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_style_text_color(s_emptyLbl, lv_color_hex(theme::kTextPrimary), 0);
     lv_obj_align(s_emptyLbl, LV_ALIGN_TOP_MID, 0, 22);
 
-    lv_obj_t *showAllBtn = lv_button_create(s_emptyBox);
-    lv_obj_set_size(showAllBtn, 200, 52);
-    lv_obj_set_style_bg_color(showAllBtn, lv_color_hex(theme::kAccentBlue), 0);
-    lv_obj_set_style_radius(showAllBtn, 26, 0);
-    lv_obj_set_style_shadow_width(showAllBtn, 0, 0);
-    lv_obj_align(showAllBtn, LV_ALIGN_BOTTOM_MID, 0, -18);
-    lv_obj_add_event_cb(showAllBtn, onAllFilterClick, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *sal = lv_label_create(showAllBtn);
+    s_showAllBtn = lv_button_create(s_emptyBox);
+    lv_obj_set_size(s_showAllBtn, 200, 52);
+    lv_obj_set_style_bg_color(s_showAllBtn, lv_color_hex(p.accentPrimary), 0);
+    lv_obj_set_style_radius(s_showAllBtn, 26, 0);
+    lv_obj_set_style_shadow_width(s_showAllBtn, 0, 0);
+    lv_obj_align(s_showAllBtn, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_add_event_cb(s_showAllBtn, onAllFilterClick, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *sal = lv_label_create(s_showAllBtn);
     lv_label_set_text(sal, "Show All Cards");
     lv_obj_set_style_text_font(sal, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(sal, lv_color_white(), 0);
     lv_obj_center(sal);
 
     // A-Z Scrubber Rail (44 x 460 at right edge of Library view)
@@ -1696,17 +1811,17 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_gesture_bubble(s_browseRightGrid, true);
 
     // ---- 5. Bottom Floating Dock (928 x 76) ----
-    lv_obj_t *botDock = lv_obj_create(scr);
-    lv_obj_set_size(botDock, kContentW, kBotDockH);
-    lv_obj_set_pos(botDock, kContentX, kContentH);
-    lv_obj_set_style_bg_color(botDock, lv_color_hex(theme::kBgCanvas), 0);
-    lv_obj_set_style_bg_opa(botDock, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(botDock, 0, 0);
-    lv_obj_set_style_radius(botDock, 0, 0);
-    lv_obj_set_style_pad_all(botDock, 0, 0);
-    lv_obj_set_scrollable(botDock, false);
+    s_botDock = lv_obj_create(scr);
+    lv_obj_set_size(s_botDock, kContentW, kBotDockH);
+    lv_obj_set_pos(s_botDock, kContentX, kContentH);
+    lv_obj_set_style_bg_color(s_botDock, lv_color_hex(p.bgCanvas), 0);
+    lv_obj_set_style_bg_opa(s_botDock, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_botDock, 0, 0);
+    lv_obj_set_style_radius(s_botDock, 0, 0);
+    lv_obj_set_style_pad_all(s_botDock, 0, 0);
+    lv_obj_set_scrollable(s_botDock, false);
 
-    s_libBotControls = lv_obj_create(botDock);
+    s_libBotControls = lv_obj_create(s_botDock);
     lv_obj_set_size(s_libBotControls, 356, kBotDockH);
     lv_obj_set_pos(s_libBotControls, 0, 0);
     lv_obj_set_style_bg_opa(s_libBotControls, LV_OPA_TRANSP, 0);
@@ -1718,23 +1833,23 @@ void ui_grid_create(lv_obj_t *scr) {
     s_sortBtn = lv_button_create(s_libBotControls);
     lv_obj_set_size(s_sortBtn, 112, 44);
     lv_obj_set_pos(s_sortBtn, 14, 16);
-    lv_obj_set_style_bg_color(s_sortBtn, lv_color_hex(theme::kBgElevated), 0);
+    lv_obj_set_style_bg_color(s_sortBtn, lv_color_hex(p.bgElevated), 0);
     lv_obj_set_style_radius(s_sortBtn, 22, 0);
     lv_obj_set_style_border_width(s_sortBtn, 1, 0);
-    lv_obj_set_style_border_color(s_sortBtn, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_border_color(s_sortBtn, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_shadow_width(s_sortBtn, 0, 0);
     lv_obj_add_event_cb(s_sortBtn, onSortCycle, LV_EVENT_CLICKED, nullptr);
     s_sortLbl = lv_label_create(s_sortBtn);
     lv_label_set_text(s_sortLbl, "Sort: A-Z");
     lv_obj_set_style_text_font(s_sortLbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_sortLbl, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(s_sortLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_center(s_sortLbl);
 
-    auto mkStepBtn = [&](const char *txt, int x, lv_event_cb_t cb) {
+    auto mkStepBtn = [&](const char *txt, int x, lv_event_cb_t cb, lv_obj_t **outLbl) {
         lv_obj_t *b = lv_button_create(s_libBotControls);
         lv_obj_set_size(b, 40, 44);
         lv_obj_set_pos(b, x, 16);
-        lv_obj_set_style_bg_color(b, lv_color_hex(theme::kBgElevated), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(p.bgElevated), 0);
         lv_obj_set_style_radius(b, 22, 0);
         lv_obj_set_style_border_width(b, 0, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
@@ -1742,11 +1857,12 @@ void ui_grid_create(lv_obj_t *scr) {
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, txt);
         lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(l, lv_color_hex(theme::kTextPrimary), 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(p.textPrimary), 0);
         lv_obj_center(l);
+        if (outLbl) *outLbl = l;
         return b;
     };
-    s_prevBtn = mkStepBtn(LV_SYMBOL_LEFT, 130, onPrevClick);
+    s_prevBtn = mkStepBtn(LV_SYMBOL_LEFT, 130, onPrevClick, &s_prevLbl);
 
     s_pageDotsRow = lv_obj_create(s_libBotControls);
     lv_obj_set_size(s_pageDotsRow, 122, 44);
@@ -1759,53 +1875,71 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_flex_align(s_pageDotsRow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollable(s_pageDotsRow, false);
 
-    s_nextBtn = mkStepBtn(LV_SYMBOL_RIGHT, 296, onNextClick);
+    s_nextBtn = mkStepBtn(LV_SYMBOL_RIGHT, 296, onNextClick, &s_nextLbl);
 
     // Floating Mini-Player Pill
-    s_npPill = lv_obj_create(botDock);
+    s_npPill = lv_obj_create(s_botDock);
     lv_obj_set_size(s_npPill, 548, 58);
     lv_obj_align(s_npPill, LV_ALIGN_RIGHT_MID, -18, 0);
-    lv_obj_set_style_bg_color(s_npPill, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_color(s_npPill, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_bg_opa(s_npPill, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_npPill, 1, 0);
-    lv_obj_set_style_border_color(s_npPill, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_border_color(s_npPill, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_radius(s_npPill, 29, 0);
     lv_obj_set_style_pad_all(s_npPill, 7, 0);
     lv_obj_set_scrollable(s_npPill, false);
     lv_obj_set_clickable(s_npPill, true);
     lv_obj_add_event_cb(s_npPill, [](lv_event_t *) { ui_modals_open_player(); }, LV_EVENT_CLICKED, nullptr);
 
+    s_npIdleBadge = lv_obj_create(s_npPill);
+    lv_obj_set_size(s_npIdleBadge, 44, 44);
+    lv_obj_set_style_bg_color(s_npIdleBadge, lv_color_hex(p.bgElevated), 0);
+    lv_obj_set_style_bg_opa(s_npIdleBadge, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_npIdleBadge, 0, 0);
+    lv_obj_set_style_radius(s_npIdleBadge, 22, 0);
+    lv_obj_set_style_pad_all(s_npIdleBadge, 0, 0);
+    lv_obj_set_scrollable(s_npIdleBadge, false);
+    lv_obj_set_clickable(s_npIdleBadge, false);
+    lv_obj_align(s_npIdleBadge, LV_ALIGN_LEFT_MID, 0, 0);
+    s_npIdleIcon = lv_label_create(s_npIdleBadge);
+    lv_label_set_text(s_npIdleIcon, LV_SYMBOL_AUDIO);
+    lv_obj_set_style_text_font(s_npIdleIcon, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_npIdleIcon, lv_color_hex(p.textMuted), 0);
+    lv_obj_center(s_npIdleIcon);
+    lv_obj_set_clickable(s_npIdleIcon, false);
+
     s_npImg = lv_image_create(s_npPill);
     lv_obj_set_size(s_npImg, 44, 44);
     lv_image_set_scale(s_npImg, 44 * 256 / THUMB_SIZE);
-    lv_obj_set_style_bg_color(s_npImg, lv_color_hex(theme::kBgCard), 0);
+    lv_obj_set_style_bg_color(s_npImg, lv_color_hex(p.bgCard), 0);
     lv_obj_set_style_bg_opa(s_npImg, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(s_npImg, 22, 0);
     lv_obj_set_style_clip_corner(s_npImg, true, 0);
     lv_obj_align(s_npImg, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_hidden(s_npImg, true);
 
     s_npDot = lv_obj_create(s_npPill);
     lv_obj_set_size(s_npDot, 10, 10);
     lv_obj_set_style_radius(s_npDot, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_npDot, lv_color_hex(theme::kTextDim), 0);
+    lv_obj_set_style_bg_color(s_npDot, lv_color_hex(p.textDim), 0);
     lv_obj_set_style_bg_opa(s_npDot, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_npDot, 0, 0);
     lv_obj_align(s_npDot, LV_ALIGN_TOP_LEFT, 56, 7);
 
     s_npTitleLbl = lv_label_create(s_npPill);
-    lv_label_set_text(s_npTitleLbl, "Tap to control player");
+    lv_label_set_text(s_npTitleLbl, "Yoto Player");
     lv_label_set_long_mode(s_npTitleLbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_npTitleLbl, 396);
     lv_obj_set_style_text_font(s_npTitleLbl, &lv_font_montserrat_16, 0);
-    lv_obj_set_style_text_color(s_npTitleLbl, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(s_npTitleLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_align(s_npTitleLbl, LV_ALIGN_TOP_LEFT, 72, 2);
 
     s_npPlayerLbl = lv_label_create(s_npPill);
-    lv_label_set_text(s_npPlayerLbl, "Yoto Player");
+    lv_label_set_text(s_npPlayerLbl, "Ready");
     lv_label_set_long_mode(s_npPlayerLbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_npPlayerLbl, 408);
     lv_obj_set_style_text_font(s_npPlayerLbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(s_npPlayerLbl, lv_color_hex(theme::kTextMuted), 0);
+    lv_obj_set_style_text_color(s_npPlayerLbl, lv_color_hex(p.textMuted), 0);
     lv_obj_align(s_npPlayerLbl, LV_ALIGN_BOTTOM_LEFT, 56, -2);
 
     s_npPlayPauseBtn = lv_button_create(s_npPill);
@@ -1842,8 +1976,7 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_obj_set_clickable(devZone, true);
     lv_obj_add_event_cb(devZone, onDevTapZone, LV_EVENT_CLICKED, nullptr);
 
-    ui_grid_update_filter_buttons();
-    ui_grid_update_now_playing();
+    ui_grid_apply_theme();
     ui_grid_show_tab(kTabHome);
     ESP_LOGI(TAG, "9-inch Material 3 rail + Editorial Home initialized");
 }

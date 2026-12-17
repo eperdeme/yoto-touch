@@ -102,6 +102,8 @@ static bool test_recent_history_and_nvs_persistence() {
 
     g_app.brightness = 72;
     app_state_save_brightness();
+    g_app.themeId = 1;
+    app_state_save_theme();
     g_app.currentPage = 2;
     app_state_save_ui();
 
@@ -109,6 +111,7 @@ static bool test_recent_history_and_nvs_persistence() {
     g_app = AppState();
     app_state_init();
     TEST_ASSERT_EQ(g_app.brightness, 72);
+    TEST_ASSERT_EQ(g_app.themeId, 1);
     TEST_ASSERT_STR_EQ(g_app.recentCardIds[0], "hist-40");
     // Kid-first landing picks "recent" page 0 when recent history exists.
     TEST_ASSERT_STR_EQ(g_app.currentSource, "recent");

@@ -15,6 +15,7 @@ SHOTS=(
   player
   browse_series
   browse_authors
+  settings
   auth_qr
   setup
   dev

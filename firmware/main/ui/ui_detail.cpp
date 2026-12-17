@@ -89,23 +89,24 @@ static void dismissDetail() {
 }
 
 static void updateContentTabs() {
+    const auto &p = theme::current();
     if (s_tabAboutBtn && s_tabChaptersBtn) {
-        lv_obj_set_style_bg_color(s_tabAboutBtn, lv_color_hex(theme::kAccentBlue), 0);
+        lv_obj_set_style_bg_color(s_tabAboutBtn, lv_color_hex(p.accentPrimary), 0);
         lv_obj_set_style_bg_opa(
             s_tabAboutBtn, !s_showChaptersTab ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_bg_color(s_tabChaptersBtn, lv_color_hex(theme::kAccentBlue), 0);
+        lv_obj_set_style_bg_color(s_tabChaptersBtn, lv_color_hex(p.accentPrimary), 0);
         lv_obj_set_style_bg_opa(
             s_tabChaptersBtn, s_showChaptersTab ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
     if (s_tabAboutLbl) {
         lv_obj_set_style_text_color(
             s_tabAboutLbl,
-            !s_showChaptersTab ? lv_color_white() : lv_color_hex(theme::kTextMuted), 0);
+            !s_showChaptersTab ? lv_color_white() : lv_color_hex(p.textMuted), 0);
     }
     if (s_tabChaptersLbl) {
         lv_obj_set_style_text_color(
             s_tabChaptersLbl,
-            s_showChaptersTab ? lv_color_white() : lv_color_hex(theme::kTextMuted), 0);
+            s_showChaptersTab ? lv_color_white() : lv_color_hex(p.textMuted), 0);
     }
     if (s_descBox)     lv_obj_set_hidden(s_descBox, s_showChaptersTab);
     if (s_chaptersBox) lv_obj_set_hidden(s_chaptersBox, !s_showChaptersTab);
@@ -128,12 +129,13 @@ static void updateContentLayout(bool hasTabs) {
 
 static void populateChaptersList() {
     if (!s_chaptersBox) return;
+    const auto &p = theme::current();
     lv_obj_clean(s_chaptersBox);
     for (size_t i = 0; i < s_chapters.size(); i++) {
         const YotoChapter &ch = s_chapters[i];
         lv_obj_t *row = lv_button_create(s_chaptersBox);
         lv_obj_set_size(row, LV_PCT(100), 46);
-        lv_obj_set_style_bg_color(row, lv_color_hex(theme::kBgElevated), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(p.bgElevated), 0);
         lv_obj_set_style_radius(row, 10, 0);
         lv_obj_set_style_shadow_width(row, 0, 0);
         lv_obj_set_style_pad_hor(row, 14, 0);
@@ -156,14 +158,14 @@ static void populateChaptersList() {
         lv_label_set_long_mode(tl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(tl, dur[0] ? 400 : 480);
         lv_obj_set_style_text_font(tl, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(tl, lv_color_hex(theme::kTextPrimary), 0);
+        lv_obj_set_style_text_color(tl, lv_color_hex(p.textPrimary), 0);
         lv_obj_align(tl, LV_ALIGN_LEFT_MID, 0, 0);
 
         if (dur[0]) {
             lv_obj_t *dl = lv_label_create(row);
             lv_label_set_text(dl, dur);
             lv_obj_set_style_text_font(dl, &lv_font_montserrat_14, 0);
-            lv_obj_set_style_text_color(dl, lv_color_hex(theme::kTextMuted), 0);
+            lv_obj_set_style_text_color(dl, lv_color_hex(p.textMuted), 0);
             lv_obj_align(dl, LV_ALIGN_RIGHT_MID, 0, 0);
         }
     }
@@ -224,6 +226,7 @@ static void populateMetaRow(const std::string &series, int seqNum, int duration,
     if (!s_metaRow) return;
     lv_obj_clean(s_metaRow);
 
+    const auto &p = theme::current();
     bool seriesNavigable = !series.empty() && app_state_series_count(series) >= 2;
     if (seriesNavigable) {
         lv_obj_t *sb = lv_button_create(s_metaRow);
@@ -232,11 +235,11 @@ static void populateMetaRow(const std::string &series, int seqNum, int duration,
         lv_obj_set_style_shadow_width(sb, 0, 0);
         lv_obj_set_style_pad_hor(sb, 12, 0);
         lv_obj_set_style_pad_ver(sb, 0, 0);
-        lv_obj_set_style_bg_color(sb, lv_color_hex(theme::kAccentPurple), 0);
-        lv_obj_set_style_bg_opa(sb, LV_OPA_30, 0);
+        lv_obj_set_style_bg_color(sb, lv_color_hex(p.accentSecondary), 0);
+        lv_obj_set_style_bg_opa(sb, p.isLight ? LV_OPA_COVER : LV_OPA_30, 0);
         lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, LV_STATE_PRESSED);
         lv_obj_set_style_border_width(sb, 1, 0);
-        lv_obj_set_style_border_color(sb, lv_color_hex(theme::kAccentPurple), 0);
+        lv_obj_set_style_border_color(sb, lv_color_hex(p.accentSecondary), 0);
         lv_obj_add_event_cb(sb, [](lv_event_t *) {
             if (!s_seriesName.empty()) {
                 g_app.currentSeries = s_seriesName;
@@ -302,7 +305,7 @@ static void populateMetaRow(const std::string &series, int seqNum, int duration,
         lv_label_set_long_mode(ml, LV_LABEL_LONG_DOT);
         lv_obj_set_flex_grow(ml, 1);
         lv_obj_set_style_text_font(ml, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(ml, lv_color_hex(theme::kTextMuted), 0);
+        lv_obj_set_style_text_color(ml, lv_color_hex(p.textMuted), 0);
     }
 }
 
@@ -430,28 +433,29 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
         }
     }, LV_EVENT_GESTURE, nullptr);
 
+    const auto &p = theme::current();
     // Back button
     lv_obj_t *backBtn = lv_button_create(s_detail);
     lv_obj_set_size(backBtn, 136, 54);
     lv_obj_align(backBtn, LV_ALIGN_TOP_LEFT, 24, 20);
-    lv_obj_set_style_bg_color(backBtn, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_color(backBtn, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_radius(backBtn, 27, 0);
     lv_obj_set_style_border_width(backBtn, 1, 0);
-    lv_obj_set_style_border_color(backBtn, lv_color_hex(theme::kBorderMuted), 0);
-    lv_obj_set_style_border_color(backBtn, lv_color_hex(theme::kAccentBlue), LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(backBtn, lv_color_hex(p.borderMuted), 0);
+    lv_obj_set_style_border_color(backBtn, lv_color_hex(p.accentPrimary), LV_STATE_PRESSED);
     lv_obj_set_style_shadow_width(backBtn, 0, 0);
     lv_obj_add_event_cb(backBtn, [](lv_event_t *) { dismissDetail(); }, LV_EVENT_CLICKED, nullptr);
     lv_obj_t *backLbl = lv_label_create(backBtn);
     lv_label_set_text(backLbl, LV_SYMBOL_LEFT "  Back");
     lv_obj_set_style_text_font(backLbl, &lv_font_montserrat_18, 0);
-    lv_obj_set_style_text_color(backLbl, lv_color_white(), 0);
+    lv_obj_set_style_text_color(backLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_center(backLbl);
 
     // Left: 320x320 framed cover + target player pill + series Prev/Next
     s_coverWrap = lv_obj_create(s_detail);
     lv_obj_set_size(s_coverWrap, DETAIL_COVER_SIZE + 24, DETAIL_COVER_SIZE + 24);
     lv_obj_align(s_coverWrap, LV_ALIGN_TOP_LEFT, 46, 86);
-    lv_obj_set_style_bg_color(s_coverWrap, lv_color_hex(theme::kBgCard), 0);
+    lv_obj_set_style_bg_color(s_coverWrap, lv_color_hex(p.bgCard), 0);
     lv_obj_set_style_bg_opa(s_coverWrap, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_coverWrap, 3, 0);
     lv_obj_set_style_border_color(s_coverWrap, accent, 0);
@@ -474,10 +478,10 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_t *playerBtn = lv_button_create(s_detail);
     lv_obj_set_size(playerBtn, DETAIL_COVER_SIZE + 24, 40);
     lv_obj_align(playerBtn, LV_ALIGN_TOP_LEFT, 46, 442);
-    lv_obj_set_style_bg_color(playerBtn, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_color(playerBtn, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_radius(playerBtn, 20, 0);
     lv_obj_set_style_border_width(playerBtn, 1, 0);
-    lv_obj_set_style_border_color(playerBtn, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_border_color(playerBtn, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_shadow_width(playerBtn, 0, 0);
     lv_obj_add_event_cb(playerBtn, [](lv_event_t *) { ui_modals_open_player(); }, LV_EVENT_CLICKED, nullptr);
     s_playerTargetLbl = lv_label_create(playerBtn);
@@ -488,21 +492,21 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_set_width(s_playerTargetLbl, DETAIL_COVER_SIZE - 8);
     lv_obj_set_style_text_align(s_playerTargetLbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_playerTargetLbl, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(s_playerTargetLbl, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(s_playerTargetLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_center(s_playerTargetLbl);
 
     auto mkSeriesNavBtn = [&](int x, lv_event_cb_t cb) {
         lv_obj_t *b = lv_button_create(s_detail);
         lv_obj_set_size(b, 166, 48);
         lv_obj_align(b, LV_ALIGN_TOP_LEFT, x, 496);
-        lv_obj_set_style_bg_color(b, lv_color_hex(theme::kBgElevated), 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(p.bgElevated), 0);
         lv_obj_set_style_radius(b, 14, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
         lv_obj_set_hidden(b, true);
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
         lv_obj_t *l = lv_label_create(b);
         lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(l, lv_color_hex(theme::kTextPrimary), 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(p.textPrimary), 0);
         lv_obj_center(l);
         return b;
     };
@@ -537,7 +541,7 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_label_set_text(titleLbl, !title.empty() ? title.c_str() : (known ? known->title.c_str() : ""));
     lv_label_set_long_mode(titleLbl, LV_LABEL_LONG_DOT);
     lv_obj_set_size(titleLbl, 548, 68);
-    lv_obj_set_style_text_color(titleLbl, lv_color_white(), 0);
+    lv_obj_set_style_text_color(titleLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_set_style_text_font(titleLbl, &lv_font_montserrat_28, 0);
     lv_obj_align(titleLbl, LV_ALIGN_TOP_LEFT, 0, 0);
 
@@ -549,7 +553,7 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     }
     lv_label_set_long_mode(s_authorLbl, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_authorLbl, 548);
-    lv_obj_set_style_text_color(s_authorLbl, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(s_authorLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_set_style_text_font(s_authorLbl, &lv_font_montserrat_18, 0);
     lv_obj_align(s_authorLbl, LV_ALIGN_TOP_LEFT, 0, 66);
 
@@ -575,10 +579,10 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     s_tabsRow = lv_obj_create(right);
     lv_obj_set_size(s_tabsRow, 548, 44);
     lv_obj_align(s_tabsRow, LV_ALIGN_TOP_LEFT, 0, 144);
-    lv_obj_set_style_bg_color(s_tabsRow, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_color(s_tabsRow, lv_color_hex(p.bgBar), 0);
     lv_obj_set_style_bg_opa(s_tabsRow, LV_OPA_80, 0);
     lv_obj_set_style_border_width(s_tabsRow, 1, 0);
-    lv_obj_set_style_border_color(s_tabsRow, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_border_color(s_tabsRow, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_radius(s_tabsRow, 12, 0);
     lv_obj_set_style_pad_all(s_tabsRow, 4, 0);
     lv_obj_set_style_pad_column(s_tabsRow, 4, 0);
@@ -612,9 +616,10 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     s_descBox = lv_obj_create(right);
     lv_obj_set_size(s_descBox, 548, 270);
     lv_obj_align(s_descBox, LV_ALIGN_TOP_LEFT, 0, 144);
-    lv_obj_set_style_bg_color(s_descBox, lv_color_hex(theme::kBgBar), 0);
-    lv_obj_set_style_bg_opa(s_descBox, LV_OPA_50, 0);
-    lv_obj_set_style_border_width(s_descBox, 0, 0);
+    lv_obj_set_style_bg_color(s_descBox, lv_color_hex(p.bgBar), 0);
+    lv_obj_set_style_bg_opa(s_descBox, p.isLight ? LV_OPA_80 : LV_OPA_50, 0);
+    lv_obj_set_style_border_width(s_descBox, p.isLight ? 1 : 0, 0);
+    lv_obj_set_style_border_color(s_descBox, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_radius(s_descBox, 14, 0);
     lv_obj_set_style_pad_all(s_descBox, 14, 0);
     lv_obj_set_gesture_bubble(s_descBox, true);
@@ -623,7 +628,7 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_label_set_text(s_descLbl, "Loading story details...");
     lv_label_set_long_mode(s_descLbl, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_descLbl, 512);
-    lv_obj_set_style_text_color(s_descLbl, lv_color_hex(theme::kTextPrimary), 0);
+    lv_obj_set_style_text_color(s_descLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_set_style_text_font(s_descLbl, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_line_space(s_descLbl, 5, 0);
     lv_obj_align(s_descLbl, LV_ALIGN_TOP_LEFT, 0, 0);
@@ -632,9 +637,10 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     s_chaptersBox = lv_obj_create(right);
     lv_obj_set_size(s_chaptersBox, 548, 218);
     lv_obj_align(s_chaptersBox, LV_ALIGN_TOP_LEFT, 0, 196);
-    lv_obj_set_style_bg_color(s_chaptersBox, lv_color_hex(theme::kBgBar), 0);
-    lv_obj_set_style_bg_opa(s_chaptersBox, LV_OPA_50, 0);
-    lv_obj_set_style_border_width(s_chaptersBox, 0, 0);
+    lv_obj_set_style_bg_color(s_chaptersBox, lv_color_hex(p.bgBar), 0);
+    lv_obj_set_style_bg_opa(s_chaptersBox, p.isLight ? LV_OPA_80 : LV_OPA_50, 0);
+    lv_obj_set_style_border_width(s_chaptersBox, p.isLight ? 1 : 0, 0);
+    lv_obj_set_style_border_color(s_chaptersBox, lv_color_hex(p.borderMuted), 0);
     lv_obj_set_style_radius(s_chaptersBox, 14, 0);
     lv_obj_set_style_pad_all(s_chaptersBox, 10, 0);
     lv_obj_set_style_pad_row(s_chaptersBox, 6, 0);
@@ -646,7 +652,7 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_t *playBtn = lv_button_create(right);
     lv_obj_set_size(playBtn, 548, 68);
     lv_obj_align(playBtn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_set_style_bg_color(playBtn, lv_color_hex(theme::kAccentGreen), 0);
+    lv_obj_set_style_bg_color(playBtn, lv_color_hex(p.accentPlay), 0);
     lv_obj_set_style_radius(playBtn, 34, 0);
     lv_obj_set_style_shadow_width(playBtn, 0, 0);
     lv_obj_add_event_cb(playBtn, [](lv_event_t *) {
