@@ -1,0 +1,1901 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>yoto-touch — 9" Tablet (1024×600) UI/UX Architecture Options</title>
+<style>
+  :root {
+    --bg: #070b11;
+    --panel: #101722;
+    --panel2: #172131;
+    --border: #253349;
+    --text: #eef3fa;
+    --muted: #8b9ab0;
+    --blue: #3b82f6;
+    --green: #22c55e;
+    --purple: #8b5cf6;
+    --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top, #121c2c 0%, var(--bg) 62%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    min-height: 100vh;
+    padding: 18px 20px 32px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 14px;
+  }
+  h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 3px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 10px 12px; margin-bottom: 14px;
+  }
+  .tabs, .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button {
+    appearance: none; border: 1px solid var(--border); background: var(--panel2);
+    color: var(--text); font-size: 12.5px; font-weight: 600; padding: 7px 12px;
+    border-radius: 9px; cursor: pointer; transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #223047; }
+  button.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+  button.primary { background: var(--green); border-color: var(--green); color: #05200e; }
+  button.mode-active { background: var(--purple); border-color: var(--purple); color: #fff; }
+  .stage-box {
+    background: #0a0f17; border: 1px solid var(--border); border-radius: 18px;
+    padding: 14px; display: flex; flex-direction: column; align-items: center;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+  canvas#stage {
+    width: 100%; max-width: 940px; height: auto; border-radius: 12px;
+    cursor: pointer; touch-action: none; display: block;
+  }
+  .scrubber {
+    width: 100%; max-width: 940px; display: flex; align-items: center; gap: 10px;
+    margin-top: 12px; font-size: 12px; color: var(--muted);
+  }
+  .scrubber input[type="range"] { flex: 1; accent-color: var(--blue); }
+  .hint {
+    width: 100%; max-width: 940px; margin-top: 10px; font-size: 12.5px; color: var(--muted);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+  #exportLog {
+    display: none; margin-top: 14px; background: #05080d; border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; font-family: ui-monospace, monospace; font-size: 12px;
+    white-space: pre-wrap; color: #9be9a8; max-height: 260px; overflow: auto;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>yoto-touch — 9" Tablet (1024×600) UI/UX Options</h1>
+      <div class="sub">Apple iPadOS HIG &amp; Google Material 3 Large-Screen explorations for CrowPanel 9" (ESP32-P4 + LVGL 9)</div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="tabs" id="viewTabs">
+      <button data-view="compare" class="active">2×2 Compare</button>
+      <button data-view="material_rail">Option 1: Material 3 Rail ★</button>
+      <button data-view="ipados_split">Option 2: iPadOS Split</button>
+      <button data-view="kids_carousel">Option 3: Kid Hero</button>
+      <button data-view="evolution">Option 4: Evolution</button>
+    </div>
+    <div class="controls">
+      <button id="btnAuto" class="mode-active">▶ Auto-Play Movie</button>
+      <button id="btnTry">👆 Interactive Try-It</button>
+      <button id="btnPlayPause">Pause</button>
+      <button id="btnWebM">Export WebM</button>
+    </div>
+  </div>
+
+  <div class="stage-box">
+    <canvas id="stage" width="880" height="580"></canvas>
+    <div class="scrubber" id="scrubRow">
+      <span id="timeLbl">0.0s / 12.0s</span>
+      <input id="scrubInput" type="range" min="0" max="12" step="0.05" value="0">
+      <span id="stepLbl">Walkthrough</span>
+    </div>
+    <div class="hint">
+      <span id="hintText">Tip: Switch to any Option and click <strong>Interactive Try-It</strong> to tap cards, scrub A–Z, switch chapters, and test Now Playing live.</span>
+      <span>Logical resolution: 1024×600 (1:2 scale)</span>
+    </div>
+  </div>
+
+  <pre id="exportLog"></pre>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const DURATION = 12.0;
+  const TAB_W = 512;
+  const TAB_H = 300;
+  const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+
+  // Theme tokens matching firmware/main/ui/ui_theme.h
+  const C = {
+    bgCanvas: '#0B1018',
+    bgBar: '#131B26',
+    bgCard: '#1A2332',
+    bgElevated: '#222D3F',
+    borderMuted: '#2D3A4F',
+    textPrimary: '#F0F4F8',
+    textMuted: '#8B9AB0',
+    textDim: '#5C6B80',
+    blue: '#3B82F6',
+    green: '#22C55E',
+    purple: '#8B5CF6',
+    amber: '#F59E0B',
+    red: '#EF4444',
+  };
+
+  // ---------- Mock Yoto Library ----------
+  const CARDS = [
+    {
+      id: 'alice', title: 'Alice in Wonderland', author: 'Lewis Carroll', series: '', seq: 0,
+      dur: '2h 50m', type: 'story', motif: 'keyhole', bg1: '#233863', bg2: '#5B7DB8', accent: [91, 125, 184],
+      desc: 'Follow Alice down the rabbit hole into a curious world of talking flowers, tea parties, and the Queen of Hearts.',
+      chapters: ['Down the Rabbit-Hole', 'The Pool of Tears', 'A Mad Tea-Party', 'The Queen\'s Croquet']
+    },
+    {
+      id: 'bedtime', title: 'Bedtime Stories by Mum', author: 'Mum', series: 'Family Bedtime', seq: 1,
+      dur: '15 min', type: 'creative', motif: 'moon', bg1: '#163D6B', bg2: '#3B82C4', accent: [59, 130, 196],
+      desc: 'Follow Bedtime Stories by Mum on an unforgettable audio adventure - full of music, voices, and sound effects.',
+      chapters: ['The Sleepy Cloud', 'Starlight Boat', 'Whispering Pines']
+    },
+    {
+      id: 'bfg', title: 'The BFG', author: 'Roald Dahl', series: 'Roald Dahl Classics', seq: 2,
+      dur: '4h 20m', type: 'story', motif: 'jar', bg1: '#22594E', bg2: '#46A893', accent: [245, 158, 11],
+      desc: 'Sophie meets the Big Friendly Giant who blows wonderful dreams through bedroom windows in the witching hour.',
+      chapters: ['The Witching Hour', 'Who?', 'The Snatch', 'Dream Country', 'The Queen']
+    },
+    {
+      id: 'brains', title: 'Brains On! Science', author: 'American Public Media', series: '', seq: 0,
+      dur: '35 min', type: 'podcast', motif: 'atom', bg1: '#1E5F3E', bg2: '#3FB973', accent: [63, 185, 115],
+      desc: 'Kid co-hosts explore big questions about planets, volcanoes, octopuses, and how human ears hear music.',
+      chapters: ['Why Is the Sky Blue?', 'Inside a Volcano', 'Octopus Smarts']
+    },
+    {
+      id: 'charlie', title: 'Charlie and the Chocolate Factory', author: 'Roald Dahl', series: 'Roald Dahl Classics', seq: 3,
+      dur: '3h 15m', type: 'story', motif: 'ticket', bg1: '#59234A', bg2: '#A84E8A', accent: [234, 179, 8],
+      desc: 'Charlie Bucket finds the final Golden Ticket and steps inside Willy Wonka\'s astonishing chocolate factory.',
+      chapters: ['Here Comes Charlie', 'The Golden Ticket', 'The Chocolate Room', 'Oompa-Loompas']
+    },
+    {
+      id: 'charlotte', title: 'Charlotte\'s Web', author: 'E.B. White', series: '', seq: 0,
+      dur: '3h 30m', type: 'story', motif: 'web', bg1: '#702459', bg2: '#C74B94', accent: [199, 75, 148],
+      desc: 'A clever barn spider named Charlotte weaves miraculous words in her web to save Wilbur the pig.',
+      chapters: ['Before Breakfast', 'Wilbur', 'Escape', 'Some Pig', 'Radiant']
+    },
+    {
+      id: 'folk', title: 'Grandpa\'s Folk Songs', author: 'Grandpa', series: 'Family Bedtime', seq: 2,
+      dur: '22 min', type: 'creative', motif: 'guitar', bg1: '#1D3FA6', bg2: '#4674E8', accent: [70, 116, 232],
+      desc: 'Warm acoustic sing-along favourites recorded by Grandpa for rainy afternoons and cosy car rides.',
+      chapters: ['Morning Train', 'River Lullaby', 'Old Oak Tree', 'Goodnight Song']
+    },
+    {
+      id: 'gruffalo', title: 'The Gruffalo', author: 'Julia Donaldson', series: 'Gruffalo Tales', seq: 1,
+      dur: '28 min', type: 'story', motif: 'gruffalo', bg1: '#485A21', bg2: '#87A83B', accent: [135, 168, 59],
+      desc: 'A clever mouse takes a stroll through the deep dark wood and outwits Fox, Owl, Snake, and the Gruffalo!',
+      chapters: ['Deep Dark Wood', 'Fox & Owl', 'Meeting the Gruffalo', 'Gruffalo Crumble']
+    },
+    {
+      id: 'gruffalo2', title: 'The Gruffalo\'s Child', author: 'Julia Donaldson', series: 'Gruffalo Tales', seq: 2,
+      dur: '24 min', type: 'story', motif: 'snow', bg1: '#283A52', bg2: '#5B7BA3', accent: [91, 123, 163],
+      desc: 'On a snowy winter night, the Gruffalo\'s child tiptoes into the woods in search of the Big Bad Mouse.',
+      chapters: ['Snowy Cave', 'Snake\'s Log', 'Big Bad Mouse Shadow']
+    },
+    {
+      id: 'hp1', title: 'Harry Potter 1', author: 'J.K. Rowling', series: 'Wizarding World', seq: 1,
+      dur: '8h 18m', type: 'story', motif: 'castle', bg1: '#3C236E', bg2: '#7A4EE0', accent: [139, 92, 246],
+      desc: 'Harry Potter discovers he is a wizard and boards the Hogwarts Express for his first magical school year.',
+      chapters: ['The Boy Who Lived', 'The Vanishing Glass', 'Diagon Alley', 'Platform 9 3/4', 'Sorting Hat', 'Quidditch', 'Mirror of Erised', 'Philosopher\'s Stone']
+    },
+    {
+      id: 'hp2', title: 'Harry Potter 2', author: 'J.K. Rowling', series: 'Wizarding World', seq: 2,
+      dur: '9h 02m', type: 'story', motif: 'car', bg1: '#1B4954', bg2: '#3794A3', accent: [55, 148, 163],
+      desc: 'A flying Ford Anglia, Dobby the house-elf, and the mystery of the Chamber of Secrets await Harry at Hogwarts.',
+      chapters: ['The Burrow', 'Flying Car', 'Gilderoy Lockhart', 'Dueling Club', 'Polyjuice Potion', 'Chamber of Secrets']
+    },
+    {
+      id: 'hp3', title: 'Harry Potter 3', author: 'J.K. Rowling', series: 'Wizarding World', seq: 3,
+      dur: '10h 40m', type: 'story', motif: 'stag', bg1: '#1E2D59', bg2: '#4667B8', accent: [70, 103, 184],
+      desc: 'The Knight Bus, Hogsmeade village, and a mysterious Patronus light up Harry\'s third year at Hogwarts.',
+      chapters: ['The Knight Bus', 'Hogsmeade', 'Boggart Lesson', 'Marauder\'s Map', 'Expecto Patronum']
+    },
+    {
+      id: 'pooh', title: 'Winnie the Pooh', author: 'A.A. Milne', series: '', seq: 0,
+      dur: '2h 10m', type: 'story', motif: 'honey', bg1: '#734214', bg2: '#D98E2B', accent: [217, 142, 43],
+      desc: 'Gentle tales of Winnie-the-Pooh, Piglet, Eeyore, and Christopher Robin in the Hundred Acre Wood.',
+      chapters: ['Some Bees', 'Tight Place', 'Woozle Hunt', 'Eeyore\'s Birthday']
+    },
+    {
+      id: 'zog', title: 'Zog', author: 'Julia Donaldson', series: '', seq: 0,
+      dur: '18 min', type: 'story', motif: 'dragon', bg1: '#75251E', bg2: '#D9533B', accent: [217, 83, 59],
+      desc: 'Madam Dragon runs a school where keen young dragons learn to fly, roar, and breathe fiery flames.',
+      chapters: ['Dragon School', 'Learning to Fly', 'Golden Star']
+    },
+  ];
+
+  const SERIES = [
+    { name: 'Wizarding World', ids: ['hp1', 'hp2', 'hp3'] },
+    { name: 'Gruffalo Tales', ids: ['gruffalo', 'gruffalo2'] },
+    { name: 'Roald Dahl Classics', ids: ['bfg', 'charlie'] },
+    { name: 'Family Bedtime', ids: ['bedtime', 'folk'] },
+  ];
+
+  const AUTHORS = [
+    { name: 'Julia Donaldson', ids: ['gruffalo', 'gruffalo2', 'zog'] },
+    { name: 'J.K. Rowling', ids: ['hp1', 'hp2', 'hp3'] },
+    { name: 'Roald Dahl', ids: ['bfg', 'charlie'] },
+    { name: 'Mum & Grandpa', ids: ['bedtime', 'folk'] },
+  ];
+
+  const RECENT_IDS = ['gruffalo', 'hp1', 'bedtime', 'bfg', 'zog'];
+
+  function cardById(id) { return CARDS.find(c => c.id === id) || CARDS[0]; }
+
+  // ---------- Pre-rendered Procedural Cover Art ----------
+  const coverCache = new Map();
+  function getCoverCanvas(card) {
+    if (coverCache.has(card.id)) return coverCache.get(card.id);
+    const cv = document.createElement('canvas');
+    cv.width = 128; cv.height = 128;
+    const g = cv.getContext('2d');
+
+    const grad = g.createLinearGradient(0, 0, 128, 128);
+    grad.addColorStop(0, card.bg1);
+    grad.addColorStop(1, card.bg2);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 128, 128);
+
+    // Subtle radial glow
+    const rg = g.createRadialGradient(64, 52, 8, 64, 64, 68);
+    rg.addColorStop(0, 'rgba(255,255,255,0.22)');
+    rg.addColorStop(1, 'rgba(0,0,0,0.18)');
+    g.fillStyle = rg;
+    g.fillRect(0, 0, 128, 128);
+
+    g.save();
+    g.translate(64, 60);
+    switch (card.motif) {
+      case 'gruffalo':
+        g.fillStyle = 'rgba(20,30,10,0.45)';
+        g.beginPath(); g.arc(0, 8, 34, 0, Math.PI * 2); g.fill();
+        g.fillStyle = '#fb923c';
+        g.beginPath(); g.arc(-11, 2, 6, 0, Math.PI * 2); g.arc(11, 2, 6, 0, Math.PI * 2); g.fill();
+        g.fillStyle = '#111';
+        g.beginPath(); g.arc(-11, 2, 2.5, 0, Math.PI * 2); g.arc(11, 2, 2.5, 0, Math.PI * 2); g.fill();
+        g.fillStyle = '#fef3c7';
+        g.beginPath(); g.moveTo(-14, 18); g.lineTo(-9, 10); g.lineTo(-4, 18); g.moveTo(4, 18); g.lineTo(9, 10); g.lineTo(14, 18); g.fill();
+        break;
+      case 'snow':
+        g.fillStyle = 'rgba(255,255,255,0.85)';
+        for (const [sx, sy, r] of [[-28,-22,3],[24,-18,2.5],[-18,16,2],[30,10,3],[0,-30,2.5]]) {
+          g.beginPath(); g.arc(sx, sy, r, 0, Math.PI * 2); g.fill();
+        }
+        g.beginPath(); g.arc(0, 4, 20, 0, Math.PI * 2); g.fill();
+        break;
+      case 'castle':
+        g.fillStyle = 'rgba(15,10,30,0.65)';
+        g.fillRect(-26, -6, 14, 34); g.fillRect(-7, -20, 14, 48); g.fillRect(12, -4, 14, 32);
+        g.beginPath(); g.moveTo(-28,-6); g.lineTo(-19,-22); g.lineTo(-10,-6);
+        g.moveTo(-9,-20); g.lineTo(0,-38); g.lineTo(9,-20);
+        g.moveTo(10,-4); g.lineTo(19,-20); g.lineTo(28,-4); g.fill();
+        g.fillStyle = '#fde047';
+        g.beginPath(); g.moveTo(6,-34); g.lineTo(-4,-18); g.lineTo(3,-18); g.lineTo(-5,-4); g.lineTo(9,-21); g.lineTo(2,-21); g.closePath(); g.fill();
+        break;
+      case 'car':
+        g.fillStyle = '#bae6fd';
+        g.beginPath(); g.roundRect(-28, -4, 56, 20, 7); g.fill();
+        g.fillStyle = '#e0f2fe';
+        g.beginPath(); g.roundRect(-18, -16, 34, 14, 5); g.fill();
+        g.fillStyle = '#1e293b';
+        g.beginPath(); g.arc(-16, 16, 7, 0, Math.PI * 2); g.arc(16, 16, 7, 0, Math.PI * 2); g.fill();
+        break;
+      case 'stag':
+        g.strokeStyle = '#dbeafe'; g.lineWidth = 4; g.lineCap = 'round';
+        g.beginPath(); g.arc(0, 0, 26, 0, Math.PI * 2); g.stroke();
+        g.fillStyle = '#eff6ff';
+        g.beginPath(); g.arc(0, 2, 10, 0, Math.PI * 2); g.fill();
+        break;
+      case 'jar':
+        g.strokeStyle = 'rgba(255,255,255,0.8)'; g.lineWidth = 4;
+        g.beginPath(); g.roundRect(-20, -20, 40, 48, 12); g.stroke();
+        g.fillStyle = '#fcd34d';
+        g.beginPath(); g.arc(-6, 4, 5, 0, Math.PI * 2); g.arc(8, -4, 4, 0, Math.PI * 2); g.arc(2, 14, 4, 0, Math.PI * 2); g.fill();
+        g.fillStyle = '#f59e0b';
+        g.fillRect(-16, -26, 32, 8);
+        break;
+      case 'ticket':
+        g.rotate(-0.18);
+        g.fillStyle = '#facc15';
+        g.beginPath(); g.roundRect(-30, -16, 60, 32, 5); g.fill();
+        g.strokeStyle = '#854d0e'; g.lineWidth = 2;
+        g.strokeRect(-24, -10, 48, 20);
+        break;
+      case 'moon':
+        g.fillStyle = '#fef08a';
+        g.beginPath(); g.arc(-2, -2, 24, 0, Math.PI * 2); g.fill();
+        g.fillStyle = card.bg1;
+        g.beginPath(); g.arc(10, -8, 20, 0, Math.PI * 2); g.fill();
+        g.fillStyle = 'rgba(255,255,255,0.8)';
+        g.beginPath(); g.arc(-18, 22, 10, 0, Math.PI * 2); g.arc(-6, 20, 13, 0, Math.PI * 2); g.arc(8, 22, 10, 0, Math.PI * 2); g.fill();
+        break;
+      case 'guitar':
+        g.fillStyle = '#fbbf24';
+        g.beginPath(); g.arc(0, 12, 18, 0, Math.PI * 2); g.arc(0, -6, 12, 0, Math.PI * 2); g.fill();
+        g.fillStyle = '#451a03';
+        g.fillRect(-3, -36, 6, 34);
+        g.beginPath(); g.arc(0, 10, 6, 0, Math.PI * 2); g.fill();
+        break;
+      case 'atom':
+        g.strokeStyle = '#bbf7d0'; g.lineWidth = 3;
+        for (let a = 0; a < 3; a++) {
+          g.save(); g.rotate((a * Math.PI) / 3);
+          g.beginPath(); g.ellipse(0, 0, 32, 12, 0, 0, Math.PI * 2); g.stroke();
+          g.restore();
+        }
+        g.fillStyle = '#ffffff';
+        g.beginPath(); g.arc(0, 0, 6, 0, Math.PI * 2); g.fill();
+        break;
+      case 'web':
+        g.strokeStyle = 'rgba(255,255,255,0.75)'; g.lineWidth = 2;
+        for (let a = 0; a < 8; a++) {
+          const ang = (a * Math.PI) / 4;
+          g.beginPath(); g.moveTo(0, 0); g.lineTo(Math.cos(ang) * 34, Math.sin(ang) * 34); g.stroke();
+        }
+        for (const r of [12, 22, 32]) { g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke(); }
+        break;
+      case 'honey':
+        g.fillStyle = '#fef3c7';
+        g.beginPath(); g.roundRect(-20, -14, 40, 40, 14); g.fill();
+        g.fillStyle = '#f59e0b';
+        g.beginPath(); g.roundRect(-22, -20, 44, 14, 7); g.fill();
+        break;
+      case 'dragon':
+        g.fillStyle = '#fde047';
+        g.beginPath(); g.moveTo(-24, 18); g.quadraticCurveTo(0, -32, 24, 18); g.quadraticCurveTo(0, 4, -24, 18); g.fill();
+        g.fillStyle = '#fb923c';
+        g.beginPath(); g.moveTo(-12, 18); g.quadraticCurveTo(0, -12, 12, 18); g.fill();
+        break;
+      default:
+        g.fillStyle = '#fef08a';
+        g.beginPath(); g.arc(0, -8, 16, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.moveTo(-8, 4); g.lineTo(8, 4); g.lineTo(14, 28); g.lineTo(-14, 28); g.closePath(); g.fill();
+        break;
+    }
+    g.restore();
+
+    // Subtle bottom title badge on art
+    g.fillStyle = 'rgba(0,0,0,0.38)';
+    g.fillRect(0, 96, 128, 32);
+    g.fillStyle = 'rgba(255,255,255,0.92)';
+    g.font = `700 11px ${FONT}`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    const short = card.title.length > 15 ? card.title.slice(0, 14) + '…' : card.title;
+    g.fillText(short, 64, 112);
+
+    coverCache.set(card.id, cv);
+    return cv;
+  }
+
+  // ---------- Canvas Drawing Primitives ----------
+  function rr(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function fillRR(ctx, x, y, w, h, r, fill, stroke, lw = 1) {
+    rr(ctx, x, y, w, h, r);
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+  }
+
+  function drawCover(ctx, card, x, y, size, radius = 10, glow = false) {
+    ctx.save();
+    if (glow) {
+      ctx.shadowColor = `rgba(${card.accent[0]},${card.accent[1]},${card.accent[2]},0.65)`;
+      ctx.shadowBlur = 14;
+    }
+    rr(ctx, x, y, size, size, radius);
+    ctx.clip();
+    ctx.drawImage(getCoverCanvas(card), x, y, size, size);
+    ctx.restore();
+    if (glow) {
+      rr(ctx, x, y, size, size, radius);
+      ctx.strokeStyle = C.green;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+
+  function fitText(ctx, text, x, y, maxW, font, color, align = 'left') {
+    ctx.save();
+    ctx.font = font;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = 'middle';
+    let s = text;
+    if (ctx.measureText(s).width > maxW) {
+      while (s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+      s += '…';
+    }
+    ctx.fillText(s, x, y);
+    ctx.restore();
+  }
+
+  function drawSeriesStack(ctx, series, x, y, size) {
+    const cards = series.ids.map(cardById);
+    if (cards[2]) {
+      ctx.save(); ctx.translate(x + size * 0.54, y + size * 0.5); ctx.rotate(0.11);
+      drawCover(ctx, cards[2], -size * 0.42, -size * 0.42, size * 0.84, 8);
+      ctx.restore();
+    }
+    if (cards[1]) {
+      ctx.save(); ctx.translate(x + size * 0.46, y + size * 0.5); ctx.rotate(-0.09);
+      drawCover(ctx, cards[1], -size * 0.42, -size * 0.42, size * 0.84, 8);
+      ctx.restore();
+    }
+    drawCover(ctx, cards[0], x + size * 0.08, y + size * 0.08, size * 0.84, 8);
+  }
+
+  function drawPageDots(ctx, cx, cy, count, active) {
+    for (let i = 0; i < count; i++) {
+      const x = cx + (i - (count - 1) / 2) * 12;
+      fillRR(ctx, x - (i === active ? 6 : 3), cy - 3, i === active ? 12 : 6, 6, 3,
+             i === active ? C.blue : C.borderMuted);
+    }
+  }
+
+  function drawAzRail(ctx, x, y, h, activeLetter, showBubble) {
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    ctx.save();
+    ctx.font = `600 6.5px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const step = h / letters.length;
+    for (let i = 0; i < letters.length; i++) {
+      const ch = letters[i];
+      const ly = y + i * step + step * 0.5;
+      const isAct = activeLetter === ch;
+      ctx.fillStyle = isAct ? C.blue : C.textDim;
+      ctx.fillText(ch, x + 7, ly);
+    }
+    if (showBubble && activeLetter) {
+      const idx = letters.indexOf(activeLetter);
+      const by = Math.max(y + 18, Math.min(y + h - 18, y + (idx >= 0 ? idx : 7) * step));
+      fillRR(ctx, x - 44, by - 18, 36, 36, 18, C.blue, '#93c5fd', 1.5);
+      fitText(ctx, activeLetter, x - 26, by, 30, `800 17px ${FONT}`, '#fff', 'center');
+    }
+    ctx.restore();
+  }
+
+  function drawMiniPlayer(ctx, x, y, w, h, state, pillStyle = true) {
+    const card = cardById(state.playingId);
+    fillRR(ctx, x, y, w, h, pillStyle ? h / 2 : 12, 'rgba(22,31,45,0.94)', C.borderMuted, 1);
+    drawCover(ctx, card, x + 6, y + 4, h - 8, 6);
+    fitText(ctx, card.title, x + h + 4, y + h * 0.36, w - h - 54, `700 10px ${FONT}`, C.textPrimary);
+    fitText(ctx, `● Bedroom Yoto · ${state.vol}%`, x + h + 4, y + h * 0.72, w - h - 54, `500 8.5px ${FONT}`, C.textMuted);
+    fillRR(ctx, x + w - 34, y + 5, 28, h - 10, (h - 10) / 2, C.bgElevated);
+    fitText(ctx, state.paused ? '▶' : '❚❚', x + w - 20, y + h * 0.52, 20, `700 9px ${FONT}`, '#fff', 'center');
+  }
+
+  function drawDetailStage(ctx, x, y, w, h, card, tabChapters, slideOffset = 0, showBack = true) {
+    ctx.save();
+    rr(ctx, x, y, w, h, 0);
+    ctx.clip();
+
+    const ty = y + slideOffset * h;
+    // Artwork-tinted backdrop
+    const [ar, ag, ab] = card.accent;
+    const bg = ctx.createLinearGradient(x, ty, x + w, ty + h);
+    bg.addColorStop(0, `rgb(${Math.round(ar * 0.24 + 8)},${Math.round(ag * 0.24 + 10)},${Math.round(ab * 0.24 + 14)})`);
+    bg.addColorStop(1, '#090d14');
+    fillRR(ctx, x, ty, w, h, slideOffset > 0 ? 16 : 0, bg, slideOffset > 0 ? C.borderMuted : null, 1);
+
+    if (showBack) {
+      fillRR(ctx, x + 12, ty + 10, 62, 24, 12, 'rgba(19,27,38,0.85)', C.borderMuted, 1);
+      fitText(ctx, '‹ Back', x + 43, ty + 22, 54, `600 9.5px ${FONT}`, '#fff', 'center');
+    }
+
+    // Left cover
+    drawCover(ctx, card, x + 22, ty + 44, 152, 12, true);
+    fillRR(ctx, x + 22, ty + 206, 152, 22, 11, C.bgBar, C.borderMuted, 1);
+    fitText(ctx, '♫ Play on: Bedroom Yoto', x + 98, ty + 217, 140, `500 8px ${FONT}`, C.textPrimary, 'center');
+
+    // Right column
+    const rx = x + 196, rw = w - 216;
+    fitText(ctx, card.title, rx, ty + 46, rw, `700 15px ${FONT}`, '#fff');
+    fitText(ctx, `✎ by ${card.author}`, rx, ty + 66, rw, `500 10px ${FONT}`, C.textPrimary);
+
+    // Tappable purple Series pill + muted inline metadata
+    let metaX = rx;
+    if (card.series) {
+      const serTxt = `☰ ${card.series} #${card.seq} ›`;
+      const sw = Math.min(168, serTxt.length * 5.6 + 18);
+      fillRR(ctx, rx, ty + 78, sw, 20, 10, 'rgba(139,92,246,0.28)', C.purple, 1);
+      fitText(ctx, serTxt, rx + sw / 2, ty + 88, sw - 12, `600 8px ${FONT}`, '#fff', 'center');
+      metaX += sw + 8;
+    }
+    const typeLabel = card.type === 'podcast' ? 'Podcast' : (card.type === 'creative' ? 'Creative' : 'Story');
+    fitText(ctx, `${card.dur}  •  ${typeLabel}`, metaX, ty + 88, rx + rw - metaX, `500 8.5px ${FONT}`, C.textMuted);
+
+    // Unified segmented control
+    fillRR(ctx, rx, ty + 106, rw, 24, 7, C.bgBar, C.borderMuted, 1);
+    const half = (rw - 6) / 2;
+    fillRR(ctx, rx + 2, ty + 108, half, 20, 5, !tabChapters ? C.blue : 'transparent');
+    fillRR(ctx, rx + 4 + half, ty + 108, half, 20, 5, tabChapters ? C.blue : 'transparent');
+    fitText(ctx, 'About', rx + 2 + half / 2, ty + 118, half, `600 9px ${FONT}`, !tabChapters ? '#fff' : C.textMuted, 'center');
+    fitText(ctx, `☰ Chapters (${card.chapters.length})`, rx + 4 + half * 1.5, ty + 118, half, `600 9px ${FONT}`, tabChapters ? '#fff' : C.textMuted, 'center');
+
+    // Content area
+    fillRR(ctx, rx, ty + 136, rw, 104, 9, 'rgba(19,27,38,0.65)');
+    if (!tabChapters) {
+      ctx.save();
+      ctx.font = `400 8.8px ${FONT}`;
+      ctx.fillStyle = C.textPrimary;
+      const words = card.desc.split(' ');
+      let line = '', ly = ty + 150;
+      for (const word of words) {
+        const test = line ? line + ' ' + word : word;
+        if (ctx.measureText(test).width > rw - 18) {
+          ctx.fillText(line, rx + 9, ly);
+          line = word;
+          ly += 13;
+          if (ly > ty + 228) break;
+        } else {
+          line = test;
+        }
+      }
+      if (line && ly <= ty + 228) ctx.fillText(line, rx + 9, ly);
+      ctx.restore();
+    } else {
+      const showN = Math.min(4, card.chapters.length);
+      for (let i = 0; i < showN; i++) {
+        const cy = ty + 141 + i * 24;
+        fillRR(ctx, rx + 6, cy, rw - 12, 21, 6, i === 0 ? 'rgba(59,130,246,0.2)' : C.bgElevated);
+        fitText(ctx, `▶  ${i + 1}. ${card.chapters[i]}`, rx + 14, cy + 10.5, rw - 60, `600 8.5px ${FONT}`, C.textPrimary);
+        fitText(ctx, `${4 + i} min`, rx + rw - 14, cy + 10.5, 42, `500 7.5px ${FONT}`, C.textMuted, 'right');
+      }
+    }
+
+    // Full-width PLAY CTA
+    fillRR(ctx, rx, ty + 248, rw, 34, 17, C.green);
+    fitText(ctx, '▶  PLAY', rx + rw / 2, ty + 265, rw, `700 12px ${FONT}`, '#fff', 'center');
+    ctx.restore();
+  }
+
+  function drawNowPlayingStage(ctx, x, y, w, h, state, slideOffset = 0, chunky = false) {
+    const card = cardById(state.playingId);
+    const [ar, ag, ab] = card.accent;
+    ctx.save();
+    rr(ctx, x, y, w, h, 0);
+    ctx.clip();
+
+    const ty = y + slideOffset * h;
+    const bg = ctx.createLinearGradient(x, ty, x + w, ty + h);
+    bg.addColorStop(0, `rgb(${Math.round(ar * 0.28 + 8)},${Math.round(ag * 0.28 + 10)},${Math.round(ab * 0.28 + 15)})`);
+    bg.addColorStop(1, '#080c12');
+    fillRR(ctx, x, ty, w, h, slideOffset > 0 ? 16 : 0, bg, slideOffset > 0 ? C.borderMuted : null, 1);
+
+    // Header pill / close
+    fillRR(ctx, x + w / 2 - 22, ty + 8, 44, 4, 2, 'rgba(255,255,255,0.28)');
+    fillRR(ctx, x + w - 70, ty + 10, 56, 22, 11, 'rgba(19,27,38,0.8)', C.borderMuted, 1);
+    fitText(ctx, 'Done', x + w - 42, ty + 21, 46, `600 9px ${FONT}`, '#fff', 'center');
+
+    // Artwork
+    drawCover(ctx, card, x + 28, ty + 52, 168, 14, true);
+
+    // Info & controls on right
+    const rx = x + 220, rw = w - 246;
+    fitText(ctx, 'NOW PLAYING', rx, ty + 54, rw, `700 8px ${FONT}`, C.green);
+    fitText(ctx, card.title, rx, ty + 74, rw, `700 16px ${FONT}`, '#fff');
+    const chTitle = card.chapters[state.chapterIdx % card.chapters.length] || 'Chapter 1';
+    fitText(ctx, `Ch ${state.chapterIdx + 1}: ${chTitle}`, rx, ty + 94, rw, `500 10px ${FONT}`, C.textMuted);
+
+    // Progress bar
+    fillRR(ctx, rx, ty + 114, rw, 5, 2.5, 'rgba(255,255,255,0.14)');
+    fillRR(ctx, rx, ty + 114, rw * 0.42, 5, 2.5, '#fff');
+    fitText(ctx, '04:12', rx, ty + 127, 40, `500 7.5px ${FONT}`, C.textMuted);
+    fitText(ctx, '-06:40', rx + rw, ty + 127, 45, `500 7.5px ${FONT}`, C.textMuted, 'right');
+
+    // Transport buttons
+    const bh = chunky ? 42 : 36;
+    const bw = (rw - 24) / 4;
+    const btns = [
+      { lbl: '⏮', bg: C.bgElevated },
+      { lbl: state.paused ? '▶' : '❚❚', bg: C.blue },
+      { lbl: '⏭', bg: C.bgElevated },
+      { lbl: '■', bg: C.red },
+    ];
+    btns.forEach((b, i) => {
+      const bx = rx + i * (bw + 8);
+      fillRR(ctx, bx, ty + 142, bw, bh, bh / 2, b.bg);
+      fitText(ctx, b.lbl, bx + bw / 2, ty + 142 + bh / 2, bw, `700 ${chunky ? 14 : 12}px ${FONT}`, '#fff', 'center');
+    });
+
+    // Volume control
+    const vy = ty + (chunky ? 202 : 194);
+    fitText(ctx, `Volume · ${state.vol}% (max 70%)`, rx, vy, rw, `600 8.5px ${FONT}`, C.textMuted);
+    if (chunky) {
+      fillRR(ctx, rx, vy + 12, 46, 32, 16, C.bgElevated);
+      fitText(ctx, '−', rx + 23, vy + 28, 30, `700 16px ${FONT}`, '#fff', 'center');
+      fillRR(ctx, rx + 54, vy + 24, rw - 108, 8, 4, C.bgElevated);
+      fillRR(ctx, rx + 54, vy + 24, (rw - 108) * (state.vol / 100), 8, 4, C.blue);
+      fillRR(ctx, rx + rw - 46, vy + 12, 46, 32, 16, C.bgElevated);
+      fitText(ctx, '+', rx + rw - 23, vy + 28, 30, `700 16px ${FONT}`, '#fff', 'center');
+    } else {
+      fillRR(ctx, rx, vy + 14, rw, 8, 4, C.bgElevated);
+      fillRR(ctx, rx, vy + 14, rw * (state.vol / 100), 8, 4, C.blue);
+      fillRR(ctx, rx + rw * (state.vol / 100) - 7, vy + 11, 14, 14, 7, '#fff');
+    }
+
+    // Player switcher pills
+    const py = ty + 250;
+    fillRR(ctx, rx, py, 126, 24, 12, C.blue);
+    fitText(ctx, '✓ Bedroom Yoto', rx + 63, py + 12, 118, `600 8.5px ${FONT}`, '#fff', 'center');
+    fillRR(ctx, rx + 134, py, 124, 24, 12, C.bgElevated, C.borderMuted, 1);
+    fitText(ctx, 'Living Room Mini', rx + 196, py + 12, 116, `500 8.5px ${FONT}`, C.textMuted, 'center');
+    ctx.restore();
+  }
+
+  // ---------- Option 1: Material 3 Navigation Rail + Editorial Home ----------
+  function renderOption1(ctx, x, y, st) {
+    ctx.save();
+    ctx.translate(x, y);
+    rr(ctx, 0, 0, TAB_W, TAB_H, 0);
+    ctx.clip();
+    fillRR(ctx, 0, 0, TAB_W, TAB_H, 0, C.bgCanvas);
+
+    // Left Navigation Rail (w=52)
+    fillRR(ctx, 0, 0, 52, TAB_H, 0, C.bgBar);
+    ctx.fillStyle = C.borderMuted;
+    ctx.fillRect(51.5, 0, 0.5, TAB_H);
+
+    const railItems = [
+      { id: 'home', ico: '⌂', lbl: 'Home' },
+      { id: 'library', ico: '▦', lbl: 'Library' },
+      { id: 'series', ico: '☰', lbl: 'Series' },
+      { id: 'authors', ico: '✎', lbl: 'Authors' },
+    ];
+    railItems.forEach((it, idx) => {
+      const iy = 18 + idx * 54;
+      const act = st.tab === it.id;
+      if (act) fillRR(ctx, 8, iy, 36, 24, 12, 'rgba(59,130,246,0.28)', C.blue, 1);
+      fitText(ctx, it.ico, 26, iy + 12, 24, `700 12px ${FONT}`, act ? '#93c5fd' : C.textMuted, 'center');
+      fitText(ctx, it.lbl, 26, iy + 32, 46, `600 7.5px ${FONT}`, act ? '#fff' : C.textMuted, 'center');
+    });
+
+    // Bottom rail active dot
+    drawCover(ctx, cardById(st.playingId), 12, TAB_H - 42, 28, 14, true);
+
+    const cx = 64, cw = TAB_W - 76;
+    if (st.tab === 'home') {
+      fitText(ctx, 'Good Afternoon', cx, 20, 220, `700 15px ${FONT}`, '#fff');
+      fitText(ctx, 'Jump Back In', cx, 42, 200, `700 10px ${FONT}`, C.textMuted);
+      RECENT_IDS.slice(0, 4).forEach((id, i) => {
+        const card = cardById(id);
+        const rx = cx + i * 108;
+        drawCover(ctx, card, rx, 52, 92, 10, st.playingId === card.id);
+        fitText(ctx, card.title, rx + 46, 152, 92, `600 8.5px ${FONT}`, C.textPrimary, 'center');
+      });
+
+      fitText(ctx, 'Favourite Series', cx, 174, 200, `700 10px ${FONT}`, C.textMuted);
+      SERIES.slice(0, 4).forEach((ser, i) => {
+        const sx = cx + i * 108;
+        fillRR(ctx, sx, 184, 98, 72, 10, C.bgCard, C.borderMuted, 1);
+        drawSeriesStack(ctx, ser, sx + 22, 188, 52);
+        fitText(ctx, ser.name, sx + 49, 247, 90, `600 8px ${FONT}`, C.textPrimary, 'center');
+      });
+    } else if (st.tab === 'library') {
+      // Compact filter chips + page dots
+      const chips = ['All', 'Creative', 'Podcasts', 'New'];
+      let fx = cx;
+      chips.forEach((lbl, i) => {
+        const w = lbl.length * 5.8 + 18;
+        const act = st.filter === lbl;
+        fillRR(ctx, fx, 10, w, 20, 10, act ? C.blue : C.bgElevated);
+        fitText(ctx, lbl, fx + w / 2, 20, w, `600 8px ${FONT}`, act ? '#fff' : C.textMuted, 'center');
+        fx += w + 6;
+      });
+      drawPageDots(ctx, cx + cw - 36, 20, 3, st.page);
+
+      // 5x2 frameless grid
+      const startIdx = st.page === 1 ? 6 : 0;
+      for (let i = 0; i < 10; i++) {
+        const card = CARDS[(startIdx + i) % CARDS.length];
+        const col = i % 5, row = Math.floor(i / 5);
+        const gx = cx + col * 83;
+        const gy = 38 + row * 104;
+        drawCover(ctx, card, gx, gy, 72, 9, st.playingId === card.id);
+        fitText(ctx, card.title, gx + 36, gy + 82, 74, `600 7.8px ${FONT}`, C.textPrimary, 'center');
+      }
+      drawAzRail(ctx, TAB_W - 16, 36, 212, st.azLetter, !!st.azLetter);
+    } else if (st.tab === 'series' || st.tab === 'authors') {
+      const list = st.tab === 'series' ? SERIES : AUTHORS;
+      fitText(ctx, st.tab === 'series' ? 'Series' : 'Authors', cx, 20, 200, `700 15px ${FONT}`, '#fff');
+      list.forEach((item, i) => {
+        const ly = 38 + i * 52;
+        const act = i === st.selIdx;
+        fillRR(ctx, cx, ly, 168, 44, 10, act ? C.blue : C.bgCard);
+        drawCover(ctx, cardById(item.ids[0]), cx + 6, ly + 6, 32, 6);
+        fitText(ctx, item.name, cx + 44, ly + 17, 118, `600 9px ${FONT}`, '#fff');
+        fitText(ctx, `${item.ids.length} books`, cx + 44, ly + 31, 118, `500 7.5px ${FONT}`, act ? '#dbeafe' : C.textMuted);
+      });
+      const sel = list[st.selIdx % list.length];
+      sel.ids.forEach((id, i) => {
+        const card = cardById(id);
+        const rx = cx + 184 + (i % 3) * 86;
+        const ry = 42 + Math.floor(i / 3) * 108;
+        drawCover(ctx, card, rx, ry, 76, 9, st.playingId === card.id);
+        fitText(ctx, card.title, rx + 38, ry + 86, 78, `600 8px ${FONT}`, C.textPrimary, 'center');
+      });
+    }
+
+    // Floating mini-player dock
+    drawMiniPlayer(ctx, 96, TAB_H - 36, 372, 28, st, true);
+
+    if (st.detailCard) {
+      drawDetailStage(ctx, 0, 0, TAB_W, TAB_H, st.detailCard, st.detailChaptersTab, st.detailSlide || 0);
+    }
+    if (st.nowPlayingOpen) {
+      drawNowPlayingStage(ctx, 0, 0, TAB_W, TAB_H, st, st.npSlide || 0, false);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Option 2: iPadOS Visual Sidebar & Sheets ----------
+  function renderOption2(ctx, x, y, st) {
+    ctx.save();
+    ctx.translate(x, y);
+    rr(ctx, 0, 0, TAB_W, TAB_H, 0);
+    ctx.clip();
+    fillRR(ctx, 0, 0, TAB_W, TAB_H, 0, C.bgCanvas);
+
+    // Visual Sidebar (w=122)
+    fillRR(ctx, 0, 0, 122, TAB_H, 0, C.bgBar);
+    ctx.fillStyle = C.borderMuted;
+    ctx.fillRect(121.5, 0, 0.5, TAB_H);
+
+    fitText(ctx, 'yoto-touch', 12, 18, 98, `700 11px ${FONT}`, C.textMuted);
+    const navs = [
+      { id: 'all', lbl: 'All Cards', ico: '▦' },
+      { id: 'podcasts', lbl: 'Podcasts', ico: '♫' },
+      { id: 'creative', lbl: 'Creative', ico: '✎' },
+    ];
+    navs.forEach((n, i) => {
+      const ny = 32 + i * 24;
+      const act = st.filter === n.id && !st.selSeries;
+      if (act) fillRR(ctx, 8, ny, 106, 21, 7, C.blue);
+      fitText(ctx, `${n.ico}  ${n.lbl}`, 16, ny + 10.5, 92, `600 8.5px ${FONT}`, act ? '#fff' : C.textPrimary);
+    });
+
+    fitText(ctx, 'SERIES', 12, 114, 98, `700 7.5px ${FONT}`, C.textDim);
+    SERIES.forEach((ser, i) => {
+      const sy = 124 + i * 32;
+      const act = st.selSeries === ser.name;
+      if (act) fillRR(ctx, 8, sy, 106, 28, 8, C.bgElevated, C.blue, 1);
+      drawCover(ctx, cardById(ser.ids[0]), 12, sy + 4, 20, 4);
+      fitText(ctx, ser.name, 38, sy + 10, 72, `600 7.8px ${FONT}`, act ? '#fff' : C.textPrimary);
+      fitText(ctx, `${ser.ids.length} books`, 38, sy + 21, 72, `500 7px ${FONT}`, C.textMuted);
+    });
+
+    // Main content area: 4x2 larger frameless covers
+    const mx = 136, mw = TAB_W - 150;
+    const heading = st.selSeries || (st.filter === 'podcasts' ? 'Podcasts' : st.filter === 'creative' ? 'Creative' : 'All Cards');
+    fitText(ctx, heading, mx, 20, 260, `700 15px ${FONT}`, '#fff');
+    drawPageDots(ctx, mx + mw - 30, 20, 2, st.page);
+
+    let list = CARDS;
+    if (st.selSeries) list = CARDS.filter(c => c.series === st.selSeries);
+    else if (st.filter === 'podcasts') list = CARDS.filter(c => c.type === 'podcast');
+    else if (st.filter === 'creative') list = CARDS.filter(c => c.type === 'creative');
+
+    const start = st.page * 8;
+    for (let i = 0; i < Math.min(8, list.length - start); i++) {
+      const card = list[start + i];
+      const col = i % 4, row = Math.floor(i / 4);
+      const gx = mx + col * 92;
+      const gy = 38 + row * 108;
+      drawCover(ctx, card, gx, gy, 80, 10, st.playingId === card.id);
+      fitText(ctx, card.title, gx + 40, gy + 90, 82, `600 8px ${FONT}`, C.textPrimary, 'center');
+    }
+
+    // Centered floating mini-player pill
+    drawMiniPlayer(ctx, mx + 34, TAB_H - 36, mw - 68, 28, st, true);
+
+    if (st.detailCard) {
+      ctx.fillStyle = 'rgba(0,0,0,0.52)';
+      ctx.fillRect(0, 0, TAB_W, TAB_H);
+      drawDetailStage(ctx, 18, 12, TAB_W - 36, TAB_H - 12, st.detailCard, st.detailChaptersTab, st.detailSlide || 0, true);
+    }
+    if (st.nowPlayingOpen) {
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, 0, TAB_W, TAB_H);
+      drawNowPlayingStage(ctx, 18, 12, TAB_W - 36, TAB_H - 12, st, st.npSlide || 0, false);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Option 3: Kid-First Hero & Visual Stacks ----------
+  function renderOption3(ctx, x, y, st) {
+    ctx.save();
+    ctx.translate(x, y);
+    rr(ctx, 0, 0, TAB_W, TAB_H, 0);
+    ctx.clip();
+    fillRR(ctx, 0, 0, TAB_W, TAB_H, 0, C.bgCanvas);
+
+    // Top 4 giant kid pills
+    const pills = [
+      { id: 'foryou', lbl: '★ For You' },
+      { id: 'books', lbl: '▦ All Books' },
+      { id: 'series', lbl: '☰ Series' },
+      { id: 'audio', lbl: '♫ Audio' },
+    ];
+    pills.forEach((p, i) => {
+      const px = 14 + i * 122;
+      const act = st.tab === p.id;
+      fillRR(ctx, px, 10, 114, 28, 14, act ? C.blue : C.bgElevated);
+      fitText(ctx, p.lbl, px + 57, 24, 104, `700 9.5px ${FONT}`, act ? '#fff' : C.textPrimary, 'center');
+    });
+
+    if (st.tab === 'foryou') {
+      const playing = cardById(st.playingId);
+      const [ar, ag, ab] = playing.accent;
+      const hg = ctx.createLinearGradient(14, 48, TAB_W - 14, 152);
+      hg.addColorStop(0, `rgba(${ar},${ag},${ab},0.35)`);
+      hg.addColorStop(1, C.bgCard);
+      fillRR(ctx, 14, 48, TAB_W - 28, 104, 16, hg, C.borderMuted, 1);
+      drawCover(ctx, playing, 26, 60, 80, 10, true);
+      fitText(ctx, 'CURRENTLY PLAYING', 120, 68, 220, `700 8px ${FONT}`, C.green);
+      fitText(ctx, playing.title, 120, 88, 240, `700 15px ${FONT}`, '#fff');
+      fitText(ctx, `Ch ${st.chapterIdx + 1}: ${playing.chapters[st.chapterIdx % playing.chapters.length]} · Bedroom Yoto`,
+              120, 108, 240, `500 9px ${FONT}`, C.textMuted);
+      fillRR(ctx, 120, 120, 112, 24, 12, C.green);
+      fitText(ctx, st.paused ? '▶ Resume' : '❚❚ Pause', 176, 132, 100, `700 9.5px ${FONT}`, '#fff', 'center');
+
+      fitText(ctx, 'Jump Back In', 14, 170, 200, `700 11px ${FONT}`, C.textPrimary);
+      const shift = (st.scrollX || 0);
+      ctx.save();
+      rr(ctx, 14, 182, TAB_W - 28, 112, 0);
+      ctx.clip();
+      CARDS.slice(0, 8).forEach((card, i) => {
+        const cx = 14 + i * 102 - shift;
+        drawCover(ctx, card, cx, 184, 88, 12, st.playingId === card.id);
+        fitText(ctx, card.title, cx + 44, 282, 88, `600 8.5px ${FONT}`, C.textPrimary, 'center');
+      });
+      ctx.restore();
+    } else if (st.tab === 'series') {
+      fitText(ctx, st.openSeries ? st.openSeries : 'Pick a Story Series', 16, 54, 300, `700 13px ${FONT}`, '#fff');
+      if (!st.openSeries) {
+        SERIES.forEach((ser, i) => {
+          const sx = 16 + i * 122;
+          fillRR(ctx, sx, 72, 112, 166, 14, C.bgCard, C.borderMuted, 1);
+          drawSeriesStack(ctx, ser, sx + 12, 82, 88);
+          fitText(ctx, ser.name, sx + 56, 192, 100, `700 9px ${FONT}`, '#fff', 'center');
+          fitText(ctx, `${ser.ids.length} stories`, sx + 56, 210, 100, `500 8px ${FONT}`, C.textMuted, 'center');
+        });
+      } else {
+        const ser = SERIES.find(s => s.name === st.openSeries) || SERIES[0];
+        fillRR(ctx, TAB_W - 96, 44, 80, 22, 11, C.bgElevated);
+        fitText(ctx, 'All Series', TAB_W - 56, 55, 70, `600 8.5px ${FONT}`, '#fff', 'center');
+        ser.ids.forEach((id, i) => {
+          const card = cardById(id);
+          const cx = 20 + i * 126;
+          drawCover(ctx, card, cx, 78, 108, 12, st.playingId === card.id);
+          fitText(ctx, card.title, cx + 54, 200, 108, `700 9px ${FONT}`, '#fff', 'center');
+        });
+      }
+      drawMiniPlayer(ctx, 14, TAB_H - 38, TAB_W - 28, 30, st, true);
+    } else {
+      const list = st.tab === 'audio' ? CARDS.filter(c => c.type !== 'story') : CARDS;
+      for (let i = 0; i < Math.min(8, list.length); i++) {
+        const card = list[i];
+        const col = i % 4, row = Math.floor(i / 4);
+        const gx = 20 + col * 122;
+        const gy = 48 + row * 104;
+        drawCover(ctx, card, gx, gy, 84, 10, st.playingId === card.id);
+        fitText(ctx, card.title, gx + 42, gy + 94, 96, `600 8px ${FONT}`, C.textPrimary, 'center');
+      }
+      drawMiniPlayer(ctx, 14, TAB_H - 38, TAB_W - 28, 30, st, true);
+    }
+
+    if (st.detailCard) {
+      drawDetailStage(ctx, 0, 0, TAB_W, TAB_H, st.detailCard, st.detailChaptersTab, st.detailSlide || 0);
+    }
+    if (st.nowPlayingOpen) {
+      drawNowPlayingStage(ctx, 0, 0, TAB_W, TAB_H, st, st.npSlide || 0, true);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Option 4: Focused Evolution ----------
+  function renderOption4(ctx, x, y, st) {
+    ctx.save();
+    ctx.translate(x, y);
+    rr(ctx, 0, 0, TAB_W, TAB_H, 0);
+    ctx.clip();
+    fillRR(ctx, 0, 0, TAB_W, TAB_H, 0, C.bgCanvas);
+
+    // Top bar (clean 5 pills)
+    const topTabs = ['Home', 'Recent', 'Creative', 'Podcasts', 'Browse'];
+    let tx = 10;
+    topTabs.forEach((lbl) => {
+      const w = lbl.length * 6 + 22;
+      const act = st.tab === lbl;
+      fillRR(ctx, tx, 8, w, 24, 12, act ? C.blue : C.bgCard);
+      fitText(ctx, lbl, tx + w / 2, 20, w, `600 8.8px ${FONT}`, act ? '#fff' : C.textPrimary, 'center');
+      tx += w + 6;
+    });
+    fitText(ctx, 'Ready', TAB_W - 14, 20, 48, `500 8.5px ${FONT}`, C.textMuted, 'right');
+
+    // Frameless 5x2 grid
+    const startIdx = st.page === 1 ? 6 : 0;
+    for (let i = 0; i < 10; i++) {
+      const card = CARDS[(startIdx + i) % CARDS.length];
+      const col = i % 5, row = Math.floor(i / 5);
+      const gx = 14 + col * 94;
+      const gy = 40 + row * 106;
+      drawCover(ctx, card, gx, gy, 80, 9, st.playingId === card.id);
+      fitText(ctx, card.title, gx + 40, gy + 90, 84, `600 8px ${FONT}`, C.textPrimary, 'center');
+    }
+
+    drawAzRail(ctx, TAB_W - 16, 40, 208, st.azLetter, !!st.azLetter);
+
+    // Bottom bar: page dots + tonal mini player (replaces Prev/Next buttons)
+    fillRR(ctx, 14, TAB_H - 36, 94, 26, 13, C.bgBar, C.borderMuted, 1);
+    fitText(ctx, 'Sort: A–Z', 61, TAB_H - 23, 84, `600 8px ${FONT}`, C.textPrimary, 'center');
+    drawPageDots(ctx, 152, TAB_H - 23, 3, st.page);
+    drawMiniPlayer(ctx, 210, TAB_H - 37, 286, 28, st, false);
+
+    // Browse modal with tonal border + mini cover thumbnails
+    if (st.browseOpen) {
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      ctx.fillRect(0, 0, TAB_W, TAB_H);
+      fillRR(ctx, 16, 14, TAB_W - 32, TAB_H - 28, 14, C.bgBar, C.borderMuted, 1);
+      fitText(ctx, 'Browse Library', 30, 32, 120, `700 12px ${FONT}`, '#fff');
+      fillRR(ctx, 144, 22, 74, 20, 10, C.purple);
+      fitText(ctx, '☰ Series', 181, 32, 68, `600 8.5px ${FONT}`, '#fff', 'center');
+      fillRR(ctx, 224, 22, 74, 20, 10, C.bgElevated);
+      fitText(ctx, '✎ Authors', 261, 32, 68, `600 8.5px ${FONT}`, C.textMuted, 'center');
+      fillRR(ctx, TAB_W - 76, 22, 48, 20, 10, C.bgElevated);
+      fitText(ctx, 'Close', TAB_W - 52, 32, 44, `600 8.5px ${FONT}`, '#fff', 'center');
+
+      SERIES.forEach((ser, i) => {
+        const sy = 52 + i * 50;
+        const act = i === st.browseIdx;
+        fillRR(ctx, 26, sy, 168, 42, 9, act ? C.purple : C.bgCard);
+        drawCover(ctx, cardById(ser.ids[0]), 32, sy + 5, 32, 6);
+        fitText(ctx, ser.name, 70, sy + 16, 118, `600 8.5px ${FONT}`, '#fff');
+        fitText(ctx, `${ser.ids.length} cards`, 70, sy + 29, 118, `500 7.5px ${FONT}`, act ? '#ede9fe' : C.textMuted);
+      });
+      const sel = SERIES[st.browseIdx % SERIES.length];
+      sel.ids.forEach((id, i) => {
+        const card = cardById(id);
+        const rx = 210 + i * 92;
+        drawCover(ctx, card, rx, 60, 80, 9, st.playingId === card.id);
+        fitText(ctx, card.title, rx + 40, 152, 82, `600 8px ${FONT}`, C.textPrimary, 'center');
+      });
+    }
+
+    if (st.detailCard) {
+      drawDetailStage(ctx, 0, 0, TAB_W, TAB_H, st.detailCard, st.detailChaptersTab, 0);
+    }
+    if (st.nowPlayingOpen) {
+      ctx.fillStyle = 'rgba(0,0,0,0.58)';
+      ctx.fillRect(0, 0, TAB_W, TAB_H);
+      drawNowPlayingStage(ctx, 24, 16, TAB_W - 48, TAB_H - 32, st, st.npSlide || 0, false);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Choreographies (12s Auto-Play Scripts) ----------
+  function easeOut(p) { const k = Math.max(0, Math.min(1, p)); return 1 - Math.pow(1 - k, 3); }
+
+  function scriptOption1(t) {
+    const st = { tab: 'home', filter: 'All', page: 0, azLetter: null, selIdx: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 45, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false };
+    let cursor = null, caption = 'Editorial Home: Jump Back In + Series';
+
+    if (t < 1.8) {
+      cursor = { x: 26, y: 84, tap: t > 1.35 };
+      caption = 'Left Material 3 Rail saves vertical cover space';
+    } else if (t < 4.8) {
+      st.tab = 'library';
+      caption = 'Frameless 5×2 grid + A–Z drag callout bubble';
+      if (t > 2.2 && t < 4.2) {
+        const p = Math.min(1, (t - 2.2) / 1.4);
+        const letters = 'ABCDEFGH';
+        st.azLetter = letters[Math.min(letters.length - 1, Math.floor(p * letters.length))];
+        if (p > 0.65) st.page = 1;
+        cursor = { x: 502, y: 46 + p * 64, tap: true };
+      } else if (t >= 4.2) {
+        st.page = 1;
+        cursor = { x: 350, y: 74, tap: t > 4.5 };
+      }
+    } else if (t < 8.4) {
+      st.tab = 'library'; st.page = 1;
+      st.detailCard = cardById('hp1');
+      caption = 'Artwork-tinted Detail + unified About | Chapters';
+      if (t < 5.3) st.detailSlide = 1 - easeOut((t - 4.8) / 0.5);
+      if (t > 6.1) {
+        st.detailChaptersTab = true;
+        caption = 'Tap Chapter 1 directly — no duplicate ch chip';
+      }
+      if (t > 5.7 && t < 6.3) cursor = { x: 416, y: 118, tap: t > 5.95 };
+      else if (t > 7.2) cursor = { x: 320, y: 151, tap: t > 7.9 };
+    } else {
+      st.tab = 'library'; st.page = 1; st.playingId = 'hp1';
+      if (t < 9.3) {
+        cursor = { x: 260, y: 276, tap: t > 8.95 };
+        caption = 'Persistent Floating Mini-Player updates live';
+      } else {
+        st.nowPlayingOpen = true;
+        st.npSlide = t < 9.8 ? 1 - easeOut((t - 9.3) / 0.5) : 0;
+        if (t > 10.7) { st.vol = 60; cursor = { x: 380, y: 208, tap: true }; }
+        else cursor = { x: 320, y: 208, tap: false };
+        caption = 'Tap Mini-Player for full artwork Now Playing stage';
+      }
+    }
+    return { st, cursor, caption };
+  }
+
+  function scriptOption2(t) {
+    const st = { filter: 'all', selSeries: null, page: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 40, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false };
+    let cursor = null, caption = 'iPadOS Sidebar with visual series thumbnails';
+
+    if (t < 2.2) {
+      cursor = { x: 60, y: 202, tap: t > 1.75 };
+      caption = 'Recognize series by mini cover art in sidebar';
+    } else if (t < 4.8) {
+      st.selSeries = 'Roald Dahl Classics';
+      cursor = { x: 176, y: 80, tap: t > 4.35 };
+      caption = 'Larger 4×2 frameless covers in main pane';
+    } else if (t < 8.4) {
+      st.selSeries = 'Roald Dahl Classics';
+      st.detailCard = cardById('bfg');
+      st.detailSlide = t < 5.3 ? 1 - easeOut((t - 4.8) / 0.5) : 0;
+      caption = 'Slide-up Apple Books Detail sheet (amber tint)';
+      if (t > 6.3) st.detailChaptersTab = true;
+      if (t > 5.8 && t < 6.5) cursor = { x: 408, y: 128, tap: t > 6.15 };
+      else if (t > 7.4) cursor = { x: 340, y: 268, tap: t > 8.0 };
+    } else {
+      st.selSeries = 'Roald Dahl Classics';
+      st.playingId = 'bfg';
+      if (t < 9.3) {
+        cursor = { x: 310, y: 276, tap: t > 8.95 };
+        caption = 'Floating Mini-Player Pill reflects active card';
+      } else {
+        st.nowPlayingOpen = true;
+        st.npSlide = t < 9.8 ? 1 - easeOut((t - 9.3) / 0.5) : 0;
+        if (t > 10.6) { st.chapterIdx = 1; cursor = { x: 378, y: 168, tap: t < 11.0 }; }
+        caption = 'Slide-up Now Playing sheet with chapter skip';
+      }
+    }
+    return { st, cursor, caption };
+  }
+
+  function scriptOption3(t) {
+    const st = { tab: 'foryou', openSeries: null, scrollX: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 50, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false };
+    let cursor = null, caption = 'Kid-First: Hero Now Playing + Jump Back In';
+
+    if (t < 2.2) {
+      st.scrollX = Math.max(0, (t - 0.5) * 44);
+      cursor = { x: 315, y: 24, tap: t > 1.8 };
+      caption = 'Huge Hero banner + horizontal Jump Back In shelf';
+    } else if (t < 5.2) {
+      st.tab = 'series';
+      if (t > 3.7) {
+        st.openSeries = 'Wizarding World';
+        cursor = { x: 200, y: 132, tap: t > 4.7 };
+        caption = 'Tap series stack → choose book visually';
+      } else {
+        cursor = { x: 72, y: 150, tap: t > 3.4 };
+        caption = 'Fanned 3-cover series stacks (zero reading needed)';
+      }
+    } else if (t < 8.4) {
+      st.tab = 'series'; st.openSeries = 'Wizarding World';
+      st.detailCard = cardById('hp2');
+      st.detailSlide = t < 5.7 ? 1 - easeOut((t - 5.2) / 0.5) : 0;
+      caption = 'Detail Sheet tinted from Harry Potter 2 cover';
+      if (t > 7.1) cursor = { x: 340, y: 264, tap: t > 7.9 };
+    } else {
+      st.tab = 'foryou'; st.playingId = 'hp2';
+      if (t < 9.3) {
+        cursor = { x: 180, y: 98, tap: t > 8.95 };
+        caption = 'Hero Banner updates immediately to Harry Potter 2';
+      } else {
+        st.nowPlayingOpen = true;
+        st.npSlide = t < 9.8 ? 1 - easeOut((t - 9.3) / 0.5) : 0;
+        if (t > 10.6) { st.vol = 65; cursor = { x: 462, y: 218, tap: true }; }
+        caption = 'Chunky kid Now Playing with big − / + volume buttons';
+      }
+    }
+    return { st, cursor, caption };
+  }
+
+  function scriptOption4(t) {
+    const st = { tab: 'Home', page: 0, azLetter: null, browseOpen: false, browseIdx: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 45, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false };
+    let cursor = null, caption = 'Focused Evolution: smallest diff, cleaner surfaces';
+
+    if (t < 2.6) {
+      if (t > 0.5 && t < 2.1) {
+        const p = Math.min(1, (t - 0.5) / 1.2);
+        const letters = 'ABCDEFG';
+        st.azLetter = letters[Math.min(letters.length - 1, Math.floor(p * letters.length))];
+        cursor = { x: 502, y: 48 + p * 54, tap: true };
+      } else if (t >= 2.1) {
+        cursor = { x: 300, y: 20, tap: t > 2.3 };
+      }
+      caption = 'Frameless covers + page dots + A–Z drag bubble';
+    } else if (t < 5.6) {
+      st.browseOpen = true;
+      if (t > 3.6) st.browseIdx = 3;
+      if (t < 3.8) cursor = { x: 108, y: 222, tap: t > 3.35 };
+      else cursor = { x: 250, y: 100, tap: t > 5.1 };
+      caption = 'Browse modal: tonal surface + cover thumbnails';
+    } else if (t < 8.6) {
+      st.detailCard = cardById('bedtime');
+      if (t > 6.6) st.detailChaptersTab = true;
+      if (t > 6.1 && t < 6.8) cursor = { x: 416, y: 118, tap: t > 6.45 };
+      else if (t > 7.5) cursor = { x: 340, y: 264, tap: t > 8.1 };
+      caption = 'Updated Detail: no ch-chip, segmented tabs, PLAY CTA';
+    } else {
+      st.playingId = 'bedtime';
+      if (t < 9.4) {
+        cursor = { x: 340, y: 277, tap: t > 9.05 };
+        caption = 'Tap bottom Now Playing dock';
+      } else {
+        st.nowPlayingOpen = true;
+        st.npSlide = t < 9.9 ? 1 - easeOut((t - 9.4) / 0.5) : 0;
+        caption = 'Tonal Now Playing replaces neon-bordered modal';
+      }
+    }
+    return { st, cursor, caption };
+  }
+
+  function renderOptionByName(ctx, opt, x, y, st) {
+    if (opt === 'material_rail') renderOption1(ctx, x, y, st);
+    else if (opt === 'ipados_split') renderOption2(ctx, x, y, st);
+    else if (opt === 'kids_carousel') renderOption3(ctx, x, y, st);
+    else renderOption4(ctx, x, y, st);
+  }
+
+  function scriptByName(opt, t) {
+    if (opt === 'material_rail') return scriptOption1(t);
+    if (opt === 'ipados_split') return scriptOption2(t);
+    if (opt === 'kids_carousel') return scriptOption3(t);
+    return scriptOption4(t);
+  }
+
+  function drawTouchCursor(ctx, ox, oy, cursor) {
+    if (!cursor) return;
+    const x = ox + cursor.x, y = oy + cursor.y;
+    ctx.save();
+    if (cursor.tap) {
+      ctx.beginPath(); ctx.arc(x, y, 16, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 2; ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(x, y, cursor.tap ? 8 : 9, 0, Math.PI * 2);
+    ctx.fillStyle = cursor.tap ? 'rgba(59,130,246,0.78)' : 'rgba(255,255,255,0.32)';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.restore();
+  }
+
+  // ---------- Frame Renderers (Comparison & Single) ----------
+  const OPTIONS_META = [
+    { id: 'material_rail', title: 'Option 1: Material 3 Rail + Editorial Home ★' },
+    { id: 'ipados_split',  title: 'Option 2: iPadOS Visual Sidebar & Sheets' },
+    { id: 'kids_carousel', title: 'Option 3: Kid-First Hero & Visual Stacks' },
+    { id: 'evolution',     title: 'Option 4: Focused Evolution (Smallest Diff)' },
+  ];
+
+  function renderCompareFrame(ctx, W, H, tSec) {
+    fillRR(ctx, 0, 0, W, H, 0, '#070b11');
+    const padX = 16, padY = 12, gapX = 16, gapY = 14;
+    const cardW = (W - padX * 2 - gapX) / 2;
+    const cardH = (H - padY * 2 - gapY) / 2;
+    const scale = Math.min((cardW - 14) / TAB_W, (cardH - 42) / TAB_H);
+    const drawW = TAB_W * scale, drawH = TAB_H * scale;
+
+    OPTIONS_META.forEach((meta, idx) => {
+      const col = idx % 2, row = Math.floor(idx / 2);
+      const bx = padX + col * (cardW + gapX);
+      const by = padY + row * (cardH + gapY);
+      fillRR(ctx, bx, by, cardW, cardH, 12, '#0f1622', idx === 0 ? C.blue : C.borderMuted, idx === 0 ? 1.5 : 1);
+      fitText(ctx, meta.title, bx + 12, by + 15, cardW - 24, `700 12px ${FONT}`, idx === 0 ? '#93c5fd' : '#fff');
+
+      const sx = bx + (cardW - drawW) / 2;
+      const sy = by + 27;
+      const { st, cursor, caption } = scriptByName(meta.id, tSec);
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.scale(scale, scale);
+      renderOptionByName(ctx, meta.id, 0, 0, st);
+      drawTouchCursor(ctx, 0, 0, cursor);
+      ctx.restore();
+
+      fitText(ctx, caption, bx + cardW / 2, by + cardH - 11, cardW - 18, `500 10.5px ${FONT}`, C.textMuted, 'center');
+    });
+  }
+
+  function renderSingleFrame(ctx, W, H, optId, tSec, manualState) {
+    fillRR(ctx, 0, 0, W, H, 0, '#070b11');
+    const meta = OPTIONS_META.find(m => m.id === optId) || OPTIONS_META[0];
+    fillRR(ctx, 10, 8, W - 20, H - 16, 14, '#0f1622', C.borderMuted, 1);
+    fitText(ctx, meta.title, 24, 24, W - 48, `700 13.5px ${FONT}`, '#93c5fd');
+
+    const padX = 24;
+    const availW = W - padX * 2;
+    const availH = H - 72;
+    const scale = Math.min(availW / TAB_W, availH / TAB_H);
+    const ox = (W - TAB_W * scale) / 2;
+    const oy = 38;
+
+    let st, cursor = null, caption = 'Interactive Try-It Mode — tap cards, tabs, or controls';
+    if (manualState) {
+      st = manualState;
+    } else {
+      const res = scriptByName(optId, tSec);
+      st = res.st; cursor = res.cursor; caption = res.caption;
+    }
+
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+    renderOptionByName(ctx, optId, 0, 0, st);
+    drawTouchCursor(ctx, 0, 0, cursor);
+    ctx.restore();
+
+    fitText(ctx, caption, W / 2, H - 20, W - 44, `500 11.5px ${FONT}`, C.textMuted, 'center');
+    return { ox, oy, scale };
+  }
+
+  // ---------- 256-color GIF Palette + LZW Encoder ----------
+  function buildGifPalette() {
+    const pal = new Uint8Array(256 * 3);
+    let idx = 0;
+    for (let r = 0; r < 6; r++)
+      for (let g = 0; g < 6; g++)
+        for (let b = 0; b < 6; b++) {
+          pal[idx * 3]     = Math.round(r * 255 / 5);
+          pal[idx * 3 + 1] = Math.round(g * 255 / 5);
+          pal[idx * 3 + 2] = Math.round(b * 255 / 5);
+          idx++;
+        }
+    for (let i = 0; i < 24; i++) {
+      const v = Math.round((i + 1) * 255 / 25);
+      pal[idx * 3] = pal[idx * 3 + 1] = pal[idx * 3 + 2] = v;
+      idx++;
+    }
+    const brand = [
+      [7, 11, 17], [11, 16, 24], [15, 22, 34], [19, 27, 38],
+      [26, 35, 50], [34, 45, 63], [45, 58, 79], [240, 244, 248],
+      [139, 154, 176], [92, 107, 128], [59, 130, 246], [34, 197, 94],
+      [139, 92, 246], [245, 158, 11], [239, 68, 68], [147, 197, 253],
+    ];
+    for (const [r, g, b] of brand) {
+      pal[idx * 3] = r; pal[idx * 3 + 1] = g; pal[idx * 3 + 2] = b;
+      idx++;
+    }
+
+    const lut = new Uint8Array(32768);
+    for (let r5 = 0; r5 < 32; r5++) {
+      const r = (r5 << 3) | (r5 >> 2);
+      for (let g5 = 0; g5 < 32; g5++) {
+        const g = (g5 << 3) | (g5 >> 2);
+        for (let b5 = 0; b5 < 32; b5++) {
+          const b = (b5 << 3) | (b5 >> 2);
+          let best = 0, bestD = 1e9;
+          for (let p = 0; p < 256; p++) {
+            const dr = r - pal[p * 3];
+            const dg = g - pal[p * 3 + 1];
+            const db = b - pal[p * 3 + 2];
+            const d = dr * dr * 2 + dg * dg * 4 + db * db;
+            if (d < bestD) { bestD = d; best = p; if (d === 0) break; }
+          }
+          lut[(r5 << 10) | (g5 << 5) | b5] = best;
+        }
+      }
+    }
+    return { pal, lut };
+  }
+
+  function lzwEncode(indices) {
+    const minCode = 8, clearCode = 256, eoiCode = 257;
+    const out = [minCode];
+    const sub = new Uint8Array(256);
+    let subLen = 0, bitBuf = 0, bitCnt = 0;
+
+    function pushByte(b) {
+      sub[subLen++] = b;
+      if (subLen === 255) {
+        out.push(255);
+        for (let i = 0; i < 255; i++) out.push(sub[i]);
+        subLen = 0;
+      }
+    }
+    function writeBits(code, width) {
+      bitBuf |= code << bitCnt;
+      bitCnt += width;
+      while (bitCnt >= 8) {
+        pushByte(bitBuf & 0xff);
+        bitBuf >>= 8;
+        bitCnt -= 8;
+      }
+    }
+
+    const HASH_SZ = 16384;
+    const keys = new Int32Array(HASH_SZ);
+    const vals = new Int16Array(HASH_SZ);
+    const resetTable = () => keys.fill(-1);
+    resetTable();
+
+    let nextCode = 258, codeSize = 9;
+    writeBits(clearCode, codeSize);
+    let prefix = indices[0];
+    for (let i = 1; i < indices.length; i++) {
+      const k = indices[i];
+      const key = (prefix << 8) | k;
+      let h = ((key * 2654435761) >>> 18) & (HASH_SZ - 1);
+      let found = -1;
+      while (keys[h] !== -1) {
+        if (keys[h] === key) { found = vals[h]; break; }
+        h = (h + 1) & (HASH_SZ - 1);
+      }
+      if (found !== -1) {
+        prefix = found;
+      } else {
+        writeBits(prefix, codeSize);
+        if (nextCode < 4096) {
+          keys[h] = key;
+          vals[h] = nextCode++;
+          if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++;
+        } else {
+          writeBits(clearCode, codeSize);
+          resetTable();
+          nextCode = 258;
+          codeSize = 9;
+        }
+        prefix = k;
+      }
+    }
+    writeBits(prefix, codeSize);
+    writeBits(eoiCode, codeSize);
+    if (bitCnt > 0) pushByte(bitBuf & 0xff);
+    if (subLen > 0) {
+      out.push(subLen);
+      for (let i = 0; i < subLen; i++) out.push(sub[i]);
+    }
+    out.push(0);
+    return new Uint8Array(out);
+  }
+
+  function encodeGif(w, h, framesRgba, delayCs, palData) {
+    const chunks = [];
+    const pushBytes = arr => chunks.push(arr instanceof Uint8Array ? arr : new Uint8Array(arr));
+    const pushStr = s => pushBytes([...s].map(c => c.charCodeAt(0)));
+    const pushU16 = v => pushBytes([v & 0xff, (v >> 8) & 0xff]);
+
+    pushStr('GIF89a');
+    pushU16(w); pushU16(h);
+    pushBytes([0xF7, 0x00, 0x00]);
+    pushBytes(palData.pal);
+
+    pushBytes([0x21, 0xFF, 0x0B]);
+    pushStr('NETSCAPE2.0');
+    pushBytes([0x03, 0x01, 0x00, 0x00, 0x00]);
+
+    const indices = new Uint8Array(w * h);
+    const { lut } = palData;
+
+    for (const rgba of framesRgba) {
+      for (let p = 0, j = 0; p < indices.length; p++, j += 4) {
+        const r5 = rgba[j] >> 3;
+        const g5 = rgba[j + 1] >> 3;
+        const b5 = rgba[j + 2] >> 3;
+        indices[p] = lut[(r5 << 10) | (g5 << 5) | b5];
+      }
+      pushBytes([0x21, 0xF9, 0x04, 0x04, delayCs & 0xff, (delayCs >> 8) & 0xff, 0x00, 0x00]);
+      pushBytes([0x2C]);
+      pushU16(0); pushU16(0); pushU16(w); pushU16(h);
+      pushBytes([0x00]);
+      pushBytes(lzwEncode(indices));
+    }
+
+    pushBytes([0x3B]);
+    return new Blob(chunks, { type: 'image/gif' });
+  }
+
+  // ---------- Headless Batch GIF Export (?export=all) ----------
+  const params = new URLSearchParams(location.search);
+  const isExport = params.get('export') === 'all';
+
+  async function runHeadlessExport() {
+    const logEl = document.getElementById('exportLog');
+    logEl.style.display = 'block';
+    const log = msg => {
+      logEl.textContent += msg + '\n';
+      console.log('[export]', msg);
+    };
+
+    try {
+      const palData = buildGifPalette();
+      const off = document.createElement('canvas');
+      const octx = off.getContext('2d', { willReadFrequently: true });
+
+      async function upload(name, blob) {
+        const res = await fetch(`/upload?name=${encodeURIComponent(name)}`, { method: 'POST', body: blob });
+        if (!res.ok) throw new Error(`upload failed for ${name}: ${res.status}`);
+        log(`Uploaded ${name} (${(blob.size / 1024).toFixed(1)} KB)`);
+      }
+
+      // 1. 2x2 Comparison GIF (760x500, 6 fps -> 72 frames = 12s)
+      {
+        const W = 760, H = 500, FPS = 6, N = 72;
+        off.width = W; off.height = H;
+        const frames = [];
+        for (let i = 0; i < N; i++) {
+          const tSec = (i / N) * DURATION;
+          renderCompareFrame(octx, W, H, tSec);
+          frames.push(new Uint8ClampedArray(octx.getImageData(0, 0, W, H).data));
+          if (i === 18) {
+            const pngBlob = await new Promise(r => off.toBlob(r, 'image/png'));
+            await upload('verify_comparison.png', pngBlob);
+          }
+        }
+        const gifBlob = encodeGif(W, H, frames, Math.round(100 / FPS), palData);
+        await upload('yoto_ui_comparison.gif', gifBlob);
+      }
+
+      // 2. Individual option GIFs (560x380, 8 fps -> 96 frames = 12s)
+      const singles = [
+        ['material_rail', 'opt1_material_rail.gif', 'verify_opt1.png', 30],
+        ['ipados_split',  'opt2_ipados_split.gif',  'verify_opt2.png', 44],
+        ['kids_carousel', 'opt3_kids_carousel.gif', 'verify_opt3.png', 24],
+        ['evolution',     'opt4_evolution.gif',     'verify_opt4.png', 36],
+      ];
+      for (const [opt, fname, vname, vframe] of singles) {
+        const W = 560, H = 380, FPS = 8, N = 96;
+        off.width = W; off.height = H;
+        const frames = [];
+        for (let i = 0; i < N; i++) {
+          const tSec = (i / N) * DURATION;
+          renderSingleFrame(octx, W, H, opt, tSec, null);
+          frames.push(new Uint8ClampedArray(octx.getImageData(0, 0, W, H).data));
+          if (i === vframe) {
+            const pngBlob = await new Promise(r => off.toBlob(r, 'image/png'));
+            await upload(vname, pngBlob);
+          }
+        }
+        const gifBlob = encodeGif(W, H, frames, Math.round(100 / FPS), palData);
+        await upload(fname, gifBlob);
+      }
+
+      await fetch('/done', { method: 'POST', body: 'OK' });
+      log('ALL DONE');
+    } catch (err) {
+      log('ERROR: ' + (err && err.stack ? err.stack : err));
+      await fetch('/done', { method: 'POST', body: 'ERR:' + err });
+    }
+  }
+
+  // ---------- Interactive Try-It State & Hit Handling ----------
+  const stage = document.getElementById('stage');
+  const sctx = stage.getContext('2d');
+  const scrubInput = document.getElementById('scrubInput');
+  const timeLbl = document.getElementById('timeLbl');
+  const stepLbl = document.getElementById('stepLbl');
+  const btnAuto = document.getElementById('btnAuto');
+  const btnTry = document.getElementById('btnTry');
+  const btnPlayPause = document.getElementById('btnPlayPause');
+  const btnWebM = document.getElementById('btnWebM');
+  const scrubRow = document.getElementById('scrubRow');
+
+  let activeView = 'compare';
+  let interactive = false;
+  let playing = true;
+  let tSec = 0;
+  let lastTs = 0;
+  let lastTransform = { ox: 0, oy: 0, scale: 1 };
+  let draggingAz = false;
+
+  const tryStates = {
+    material_rail: { tab: 'home', filter: 'All', page: 0, azLetter: null, selIdx: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 45, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false },
+    ipados_split:  { filter: 'all', selSeries: null, page: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 40, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false },
+    kids_carousel: { tab: 'foryou', openSeries: null, scrollX: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 50, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false },
+    evolution:     { tab: 'Home', page: 0, azLetter: null, browseOpen: false, browseIdx: 0, playingId: 'gruffalo', chapterIdx: 0, paused: false, vol: 45, detailCard: null, detailChaptersTab: false, nowPlayingOpen: false },
+  };
+
+  function syncCanvasSize() {
+    if (activeView === 'compare') {
+      stage.width = 880; stage.height = 580;
+    } else {
+      stage.width = 760; stage.height = 480;
+    }
+  }
+
+  function updateControlsUI() {
+    document.querySelectorAll('#viewTabs button').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === activeView);
+    });
+    btnAuto.classList.toggle('mode-active', !interactive);
+    btnTry.classList.toggle('mode-active', interactive);
+    scrubRow.style.display = interactive && activeView !== 'compare' ? 'none' : 'flex';
+    btnPlayPause.textContent = playing ? 'Pause' : 'Play';
+  }
+
+  function handleDetailAndNowPlayingTap(st, tx, ty, npInsetX = 0, npInsetY = 0) {
+    if (st.nowPlayingOpen) {
+      if (tx >= TAB_W - 76 - npInsetX && ty <= 38 + npInsetY) { st.nowPlayingOpen = false; return true; }
+      const rx = 220, rw = TAB_W - npInsetX * 2 - 246;
+      const bw = (rw - 24) / 4;
+      if (ty >= 142 + npInsetY && ty <= 186 + npInsetY && tx >= rx) {
+        const idx = Math.floor((tx - rx) / (bw + 8));
+        if (idx === 0) st.chapterIdx = Math.max(0, st.chapterIdx - 1);
+        else if (idx === 1) st.paused = !st.paused;
+        else if (idx === 2) st.chapterIdx = (st.chapterIdx + 1) % cardById(st.playingId).chapters.length;
+        else if (idx === 3) { st.paused = true; st.nowPlayingOpen = false; }
+        return true;
+      }
+      if (ty >= 194 + npInsetY && ty <= 240 + npInsetY && tx >= rx) {
+        const ratio = Math.max(0, Math.min(1, (tx - rx) / rw));
+        st.vol = Math.round(ratio * 100);
+        return true;
+      }
+      return true;
+    }
+
+    if (st.detailCard) {
+      if (tx <= 84 + npInsetX && ty <= 44 + npInsetY) { st.detailCard = null; return true; }
+      const rx = 196, rw = TAB_W - npInsetX * 2 - 216;
+      if (tx >= rx && ty >= 104 + npInsetY && ty <= 132 + npInsetY) {
+        st.detailChaptersTab = tx > rx + rw / 2;
+        return true;
+      }
+      if (st.detailChaptersTab && tx >= rx && ty >= 138 + npInsetY && ty <= 238 + npInsetY) {
+        const ch = Math.floor((ty - (140 + npInsetY)) / 24);
+        if (ch >= 0 && ch < st.detailCard.chapters.length) {
+          st.playingId = st.detailCard.id;
+          st.chapterIdx = ch;
+          st.paused = false;
+          st.detailCard = null;
+        }
+        return true;
+      }
+      if (tx >= rx && ty >= 244 + npInsetY && ty <= 286 + npInsetY) {
+        st.playingId = st.detailCard.id;
+        st.chapterIdx = 0;
+        st.paused = false;
+        st.detailCard = null;
+        return true;
+      }
+      if (st.detailCard.series && tx >= rx && tx <= rx + 170 && ty >= 76 + npInsetY && ty <= 100 + npInsetY) {
+        const sname = st.detailCard.series;
+        st.detailCard = null;
+        if (activeView === 'ipados_split') st.selSeries = sname;
+        else if (activeView === 'kids_carousel') { st.tab = 'series'; st.openSeries = sname; }
+        else if (activeView === 'material_rail') {
+          st.tab = 'series';
+          st.selIdx = Math.max(0, SERIES.findIndex(s => s.name === sname));
+        }
+        return true;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function handleInteractiveTap(tx, ty, isDrag = false) {
+    if (activeView === 'compare') {
+      const col = tx > stage.width / 2 ? 1 : 0;
+      const row = ty > stage.height / 2 ? 1 : 0;
+      const opt = OPTIONS_META[row * 2 + col].id;
+      activeView = opt;
+      interactive = true;
+      syncCanvasSize();
+      updateControlsUI();
+      return;
+    }
+
+    const st = tryStates[activeView];
+    const lx = (tx - lastTransform.ox) / lastTransform.scale;
+    const ly = (ty - lastTransform.oy) / lastTransform.scale;
+    if (lx < 0 || lx > TAB_W || ly < 0 || ly > TAB_H) return;
+
+    if (isDrag) {
+      if ((activeView === 'material_rail' && st.tab === 'library') || activeView === 'evolution') {
+        if (lx >= TAB_W - 36 && ly >= 36 && ly <= 248) {
+          const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+          const idx = Math.max(0, Math.min(25, Math.floor(((ly - 36) / 212) * 26)));
+          st.azLetter = letters[idx];
+          st.page = idx >= 7 ? 1 : 0;
+        }
+      }
+      return;
+    }
+
+    if (activeView === 'material_rail') {
+      if (handleDetailAndNowPlayingTap(st, lx, ly)) return;
+      if (lx < 52) {
+        if (ly >= TAB_H - 48) { st.nowPlayingOpen = true; return; }
+        const idx = Math.floor((ly - 18) / 54);
+        const ids = ['home', 'library', 'series', 'authors'];
+        if (idx >= 0 && idx < ids.length) st.tab = ids[idx];
+        return;
+      }
+      if (lx >= 96 && lx <= 468 && ly >= TAB_H - 38) { st.nowPlayingOpen = true; return; }
+      if (st.tab === 'home') {
+        if (ly >= 50 && ly <= 150) {
+          const idx = Math.floor((lx - 64) / 108);
+          if (idx >= 0 && idx < 4) { st.detailCard = cardById(RECENT_IDS[idx]); st.detailChaptersTab = false; }
+        } else if (ly >= 182 && ly <= 258) {
+          const idx = Math.floor((lx - 64) / 108);
+          if (idx >= 0 && idx < 4) { st.tab = 'series'; st.selIdx = idx; }
+        }
+      } else if (st.tab === 'library') {
+        if (ly >= 8 && ly <= 32) {
+          if (lx > TAB_W - 80) st.page = (st.page + 1) % 3;
+          return;
+        }
+        if (lx >= TAB_W - 22) { st.page = (st.page + 1) % 2; return; }
+        const col = Math.floor((lx - 64) / 83), row = Math.floor((ly - 38) / 104);
+        if (col >= 0 && col < 5 && row >= 0 && row < 2) {
+          const startIdx = st.page === 1 ? 6 : 0;
+          st.detailCard = CARDS[(startIdx + row * 5 + col) % CARDS.length];
+          st.detailChaptersTab = false;
+        }
+      } else {
+        const list = st.tab === 'series' ? SERIES : AUTHORS;
+        if (lx >= 64 && lx <= 232) {
+          const idx = Math.floor((ly - 38) / 52);
+          if (idx >= 0 && idx < list.length) st.selIdx = idx;
+        } else if (lx >= 248) {
+          const sel = list[st.selIdx % list.length];
+          const col = Math.floor((lx - 248) / 86), row = Math.floor((ly - 42) / 108);
+          const idx = row * 3 + col;
+          if (idx >= 0 && idx < sel.ids.length) { st.detailCard = cardById(sel.ids[idx]); st.detailChaptersTab = false; }
+        }
+      }
+    } else if (activeView === 'ipados_split') {
+      if (handleDetailAndNowPlayingTap(st, lx, ly, 18, 12)) return;
+      if (lx < 122) {
+        if (ly >= 32 && ly < 104) {
+          const idx = Math.floor((ly - 32) / 24);
+          const f = ['all', 'podcasts', 'creative'][idx];
+          if (f) { st.filter = f; st.selSeries = null; st.page = 0; }
+        } else if (ly >= 124) {
+          const idx = Math.floor((ly - 124) / 32);
+          if (idx >= 0 && idx < SERIES.length) { st.selSeries = SERIES[idx].name; st.page = 0; }
+        }
+        return;
+      }
+      if (ly >= TAB_H - 38) { st.nowPlayingOpen = true; return; }
+      if (ly <= 32 && lx > TAB_W - 80) { st.page = (st.page + 1) % 2; return; }
+      let list = CARDS;
+      if (st.selSeries) list = CARDS.filter(c => c.series === st.selSeries);
+      else if (st.filter === 'podcasts') list = CARDS.filter(c => c.type === 'podcast');
+      else if (st.filter === 'creative') list = CARDS.filter(c => c.type === 'creative');
+      const col = Math.floor((lx - 136) / 92), row = Math.floor((ly - 38) / 108);
+      const idx = st.page * 8 + row * 4 + col;
+      if (col >= 0 && col < 4 && row >= 0 && row < 2 && idx < list.length) {
+        st.detailCard = list[idx]; st.detailChaptersTab = false;
+      }
+    } else if (activeView === 'kids_carousel') {
+      if (handleDetailAndNowPlayingTap(st, lx, ly)) return;
+      if (ly <= 40) {
+        const idx = Math.floor((lx - 14) / 122);
+        const ids = ['foryou', 'books', 'series', 'audio'];
+        if (idx >= 0 && idx < ids.length) { st.tab = ids[idx]; st.openSeries = null; }
+        return;
+      }
+      if (st.tab === 'foryou') {
+        if (ly >= 48 && ly <= 152) {
+          if (lx >= 120 && lx <= 232 && ly >= 120) st.paused = !st.paused;
+          else st.nowPlayingOpen = true;
+        } else if (ly >= 182) {
+          const idx = Math.floor((lx - 14 + st.scrollX) / 102);
+          if (idx >= 0 && idx < 8) { st.detailCard = CARDS[idx]; st.detailChaptersTab = false; }
+        }
+      } else if (st.tab === 'series') {
+        if (ly >= TAB_H - 40) { st.nowPlayingOpen = true; return; }
+        if (!st.openSeries) {
+          const idx = Math.floor((lx - 16) / 122);
+          if (idx >= 0 && idx < SERIES.length) st.openSeries = SERIES[idx].name;
+        } else if (lx > TAB_W - 100 && ly < 70) {
+          st.openSeries = null;
+        } else {
+          const ser = SERIES.find(s => s.name === st.openSeries) || SERIES[0];
+          const idx = Math.floor((lx - 20) / 126);
+          if (idx >= 0 && idx < ser.ids.length) { st.detailCard = cardById(ser.ids[idx]); st.detailChaptersTab = false; }
+        }
+      } else {
+        if (ly >= TAB_H - 40) { st.nowPlayingOpen = true; return; }
+        const list = st.tab === 'audio' ? CARDS.filter(c => c.type !== 'story') : CARDS;
+        const col = Math.floor((lx - 20) / 122), row = Math.floor((ly - 48) / 104);
+        const idx = row * 4 + col;
+        if (col >= 0 && col < 4 && row >= 0 && row < 2 && idx < list.length) {
+          st.detailCard = list[idx]; st.detailChaptersTab = false;
+        }
+      }
+    } else if (activeView === 'evolution') {
+      if (handleDetailAndNowPlayingTap(st, lx, ly, st.nowPlayingOpen ? 24 : 0, st.nowPlayingOpen ? 16 : 0)) return;
+      if (st.browseOpen) {
+        if (lx > TAB_W - 86 && ly < 46) { st.browseOpen = false; return; }
+        if (lx <= 198 && ly >= 50) {
+          const idx = Math.floor((ly - 52) / 50);
+          if (idx >= 0 && idx < SERIES.length) st.browseIdx = idx;
+          return;
+        }
+        if (lx >= 206 && ly >= 56 && ly <= 160) {
+          const sel = SERIES[st.browseIdx % SERIES.length];
+          const idx = Math.floor((lx - 210) / 92);
+          if (idx >= 0 && idx < sel.ids.length) { st.browseOpen = false; st.detailCard = cardById(sel.ids[idx]); st.detailChaptersTab = false; }
+          return;
+        }
+        return;
+      }
+      if (ly <= 34) {
+        if (lx >= 230 && lx <= 310) st.browseOpen = true;
+        else st.tab = 'Home';
+        return;
+      }
+      if (ly >= TAB_H - 38) {
+        if (lx >= 210) st.nowPlayingOpen = true;
+        else if (lx >= 115 && lx < 205) st.page = (st.page + 1) % 3;
+        return;
+      }
+      const col = Math.floor((lx - 14) / 94), row = Math.floor((ly - 40) / 106);
+      if (col >= 0 && col < 5 && row >= 0 && row < 2) {
+        const startIdx = st.page === 1 ? 6 : 0;
+        st.detailCard = CARDS[(startIdx + row * 5 + col) % CARDS.length];
+        st.detailChaptersTab = false;
+      }
+    }
+  }
+
+  document.querySelectorAll('#viewTabs button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeView = btn.dataset.view;
+      if (activeView === 'compare') interactive = false;
+      syncCanvasSize();
+      updateControlsUI();
+    });
+  });
+
+  btnAuto.addEventListener('click', () => {
+    interactive = false;
+    playing = true;
+    updateControlsUI();
+  });
+
+  btnTry.addEventListener('click', () => {
+    if (activeView === 'compare') activeView = 'material_rail';
+    interactive = true;
+    syncCanvasSize();
+    updateControlsUI();
+  });
+
+  btnPlayPause.addEventListener('click', () => {
+    playing = !playing;
+    updateControlsUI();
+  });
+
+  scrubInput.addEventListener('input', () => {
+    interactive = false;
+    playing = false;
+    tSec = parseFloat(scrubInput.value) || 0;
+    updateControlsUI();
+  });
+
+  function canvasCoords(ev) {
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: ((ev.clientX - rect.left) / rect.width) * stage.width,
+      y: ((ev.clientY - rect.top) / rect.height) * stage.height,
+    };
+  }
+
+  stage.addEventListener('pointerdown', ev => {
+    const { x, y } = canvasCoords(ev);
+    if (!interactive && activeView !== 'compare') {
+      interactive = true;
+      updateControlsUI();
+    }
+    draggingAz = true;
+    handleInteractiveTap(x, y, false);
+  });
+  stage.addEventListener('pointermove', ev => {
+    if (!draggingAz || !interactive) return;
+    const { x, y } = canvasCoords(ev);
+    handleInteractiveTap(x, y, true);
+  });
+  window.addEventListener('pointerup', () => {
+    draggingAz = false;
+    for (const k of Object.keys(tryStates)) tryStates[k].azLetter = null;
+  });
+
+  // WebM Export via MediaRecorder
+  btnWebM.addEventListener('click', () => {
+    if (typeof stage.captureStream !== 'function' || typeof MediaRecorder === 'undefined') {
+      alert('MediaRecorder is not supported in this browser.');
+      return;
+    }
+    interactive = false;
+    playing = true;
+    tSec = 0;
+    updateControlsUI();
+    const stream = stage.captureStream(30);
+    const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
+    const chunks = [];
+    rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `yoto_${activeView}.webm`;
+      a.click();
+      btnWebM.textContent = 'Export WebM';
+    };
+    btnWebM.textContent = 'Recording 12s…';
+    rec.start();
+    setTimeout(() => rec.stop(), DURATION * 1000);
+  });
+
+  function tick(ts) {
+    if (!lastTs) lastTs = ts;
+    const dt = Math.min(0.1, (ts - lastTs) / 1000);
+    lastTs = ts;
+    if (playing && !interactive) {
+      tSec = (tSec + dt) % DURATION;
+      scrubInput.value = tSec.toFixed(2);
+    }
+    timeLbl.textContent = `${tSec.toFixed(1)}s / ${DURATION.toFixed(1)}s`;
+
+    if (activeView === 'compare') {
+      renderCompareFrame(sctx, stage.width, stage.height, tSec);
+      stepLbl.textContent = '2×2 Side-by-Side Comparison';
+    } else {
+      lastTransform = renderSingleFrame(
+        sctx, stage.width, stage.height, activeView, tSec,
+        interactive ? tryStates[activeView] : null
+      );
+      stepLbl.textContent = interactive ? 'Interactive Try-It' : 'Auto-Play Walkthrough';
+    }
+    requestAnimationFrame(tick);
+  }
+
+  // Pre-warm procedural covers once
+  for (const card of CARDS) getCoverCanvas(card);
+
+  if (isExport) {
+    runHeadlessExport();
+  } else {
+    syncCanvasSize();
+    updateControlsUI();
+    requestAnimationFrame(tick);
+  }
+})();
+</script>
+</body>
+</html>
