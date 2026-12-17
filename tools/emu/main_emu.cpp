@@ -1,5 +1,5 @@
 // main_emu.cpp — Headless LVGL 9 emulator for yoto-touch (1024x600).
-// Supports --shot <grid|detail|player|browse_series|browse_authors|auth_qr|dev> --out <file.ppm>
+// Supports --shot <home|grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             outPath = argv[++i];
         } else {
-            fprintf(stderr, "Usage: %s --shot <grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>\n", argv[0]);
+            fprintf(stderr, "Usage: %s --shot <home|grid|detail|player|browse_series|browse_authors|auth_qr|setup|dev> --out <file.ppm>\n", argv[0]);
             return 1;
         }
     }
@@ -129,28 +129,29 @@ int main(int argc, char **argv) {
         setupEmuData(true);
         waitForNetSync(250);
 
-        if (shot == "grid") {
-            host_touch_tap(56, 34);  // Home (All cards)
+        if (shot == "home") {
+            host_touch_tap(48, 62);   // Editorial Home tab
+            waitForNetSync(200);
+        } else if (shot == "grid") {
+            host_touch_tap(48, 152);  // Library tab
             waitForNetSync(200);
         } else if (shot == "detail") {
-            host_touch_tap(56, 34);
+            host_touch_tap(48, 152);  // Library tab
             waitForNetSync(150);
-            host_touch_tap(294, 182);  // Tap a series card (e.g. Harry Potter #1)
-            waitForNetSync(350);       // Allow 320px cover + detail metadata/chapters to load
+            host_touch_tap(362, 173); // Tap a series card (Bedtime Stories by Mum)
+            waitForNetSync(350);      // Allow 320px cover + detail metadata/chapters to load
         } else if (shot == "player") {
-            host_touch_tap(750, 562); // Tap Now Playing pill
+            host_touch_tap(732, 562); // Tap Floating Mini-Player pill
             waitForNetSync(250);
         } else if (shot == "browse_series") {
-            host_touch_tap(696, 34);  // Tap Browse button
+            host_touch_tap(48, 242);  // Series tab on Navigation Rail
             host_step_ms(120);
         } else if (shot == "browse_authors") {
-            host_touch_tap(696, 34);
-            host_step_ms(80);
-            host_touch_tap(464, 34);  // Tap Authors tab
+            host_touch_tap(48, 332);  // Authors tab on Navigation Rail
             host_step_ms(120);
         } else if (shot == "dev") {
             for (int i = 0; i < 5; i++) {
-                host_touch_tap(976, 34);
+                host_touch_tap(976, 30);
             }
             host_step_ms(120);
         } else {

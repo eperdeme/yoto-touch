@@ -215,11 +215,43 @@ static bool test_natural_sort_and_case_insensitive_grouping() {
     return true;
 }
 
+static bool test_dominant_accent_extraction() {
+    resetAppState();
+    uint8_t *buf = psram_alloc_aligned64(THUMB_BYTES);
+    TEST_ASSERT(buf != nullptr);
+
+    // Fill letterbox border with near-black and center 80x80 with vivid orange-amber RGB565
+    // R=240 (30<<11), G=140 (35<<5), B=24 (3) -> 0xF463
+    uint16_t amber = (uint16_t)((30 << 11) | (35 << 5) | 3);
+    uint16_t dark  = (uint16_t)((1 << 11) | (2 << 5) | 1);
+    for (int y = 0; y < THUMB_SIZE; y++) {
+        for (int x = 0; x < THUMB_SIZE; x++) {
+            bool inside = (x >= 40 && x < 120 && y >= 40 && y < 120);
+            uint16_t px = inside ? amber : dark;
+            size_t idx = ((size_t)y * THUMB_SIZE + (size_t)x) * 2;
+            buf[idx]     = (uint8_t)(px & 0xFF);
+            buf[idx + 1] = (uint8_t)(px >> 8);
+        }
+    }
+
+    cover_cache_insert("accent-card", buf);
+    uint32_t acc = cover_cache_get_accent("accent-card");
+    TEST_ASSERT(acc != 0);
+    int r = (int)((acc >> 16) & 0xFF);
+    int g = (int)((acc >> 8) & 0xFF);
+    int b = (int)(acc & 0xFF);
+    TEST_ASSERT(r > 210 && g > 110 && g < 180 && b < 50);
+
+    cover_cache_clear(nullptr);
+    return true;
+}
+
 int main() {
     RUN_TEST(test_filters_and_sorting);
     RUN_TEST(test_recent_history_and_nvs_persistence);
     RUN_TEST(test_lru_cover_cache_eviction);
     RUN_TEST(test_natural_sort_and_case_insensitive_grouping);
+    RUN_TEST(test_dominant_accent_extraction);
 
     printf("test_app_state: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

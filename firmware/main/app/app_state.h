@@ -36,6 +36,8 @@ struct CachedCover {
     uint8_t *data = nullptr;      // 64-byte aligned PSRAM (THUMB_BYTES)
     lv_image_dsc_t dsc = {};
     uint32_t lastUsed = 0;
+    uint32_t accentRgb = 0;
+    bool hasAccent = false;
 };
 
 struct AppState {
@@ -109,6 +111,8 @@ void cover_cache_unlock();
 // Caller must hold cover_cache_lock() or call from UI thread when no eviction runs.
 const lv_image_dsc_t *cover_cache_get_dsc(const std::string &id);
 bool cover_cache_has(const std::string &id);
+uint32_t cover_cache_extract_accent_rgb565(const uint8_t *rgb565, int w, int h);
+uint32_t cover_cache_get_accent(const std::string &id);
 
 // Takes ownership of `alignedRgb565` (must be from psram_alloc_aligned64).
 // If `id` is already present, frees `alignedRgb565` and keeps existing entry.

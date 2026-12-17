@@ -1,6 +1,7 @@
 #pragma once
 // Design tokens & small pure helpers for the 1024x600 9" Yoto Touch UI.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include "lvgl.h"
@@ -30,6 +31,31 @@ inline uint16_t hue_for_id(const char *id) {
         h *= 16777619u;
     }
     return (uint16_t)(h % 360);
+}
+
+inline void accent_for_card(const char *cardId, uint32_t coverAccentRgb,
+                            lv_color_t &outAccent, lv_color_t &outBgTop) {
+    if (coverAccentRgb != 0) {
+        int r = (int)((coverAccentRgb >> 16) & 0xFF);
+        int g = (int)((coverAccentRgb >> 8) & 0xFF);
+        int b = (int)(coverAccentRgb & 0xFF);
+        int mx = std::max(r, std::max(g, b));
+        int br = r, bg = g, bb = b;
+        if (mx > 0 && mx < 170) {
+            br = std::min(255, (r * 200) / mx);
+            bg = std::min(255, (g * 200) / mx);
+            bb = std::min(255, (b * 200) / mx);
+        }
+        outAccent = lv_color_make((uint8_t)br, (uint8_t)bg, (uint8_t)bb);
+        outBgTop = lv_color_make(
+            (uint8_t)std::min(255, (r * 22) / 100 + 8),
+            (uint8_t)std::min(255, (g * 22) / 100 + 10),
+            (uint8_t)std::min(255, (b * 22) / 100 + 14));
+        return;
+    }
+    uint16_t hue = hue_for_id(cardId);
+    outAccent = lv_color_hsv_to_rgb(hue, 70, 95);
+    outBgTop  = lv_color_hsv_to_rgb(hue, 38, 16);
 }
 
 inline void format_duration(int seconds, char *buf, size_t len) {

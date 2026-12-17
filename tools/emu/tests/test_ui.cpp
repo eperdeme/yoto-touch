@@ -89,21 +89,25 @@ static bool test_navigation_filters_and_az_rail() {
     TEST_ASSERT_EQ(g_app.libraryCards.size(), 22u);
     TEST_ASSERT_EQ(app_state_max_page(), 3);  // 22 cards / 10 per page = 3 pages
 
+    // Switch from Editorial Home to Library tab via left Material 3 rail
+    host_touch_tap(48, 152);
+    pumpWithNet(200);
+
     // Next > button -> page 1; Next > again -> page 2; < Prev -> page 1
-    host_touch_tap(198, 562);
+    host_touch_tap(412, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
-    host_touch_tap(198, 562);
+    host_touch_tap(412, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 2);
 
     // At last page, Next > does not wrap around.
-    host_touch_tap(198, 562);
+    host_touch_tap(412, 562);
     pumpWithNet(120);
     TEST_ASSERT_EQ(g_app.currentPage, 2);
 
-    host_touch_tap(74, 562);
+    host_touch_tap(246, 562);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
@@ -116,46 +120,46 @@ static bool test_navigation_filters_and_az_rail() {
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 1);
 
-    // Home button on page 1 -> resets back to page 0 cleanly
-    host_touch_tap(56, 34);
+    // All filter chip on page 1 -> resets back to page 0 cleanly
+    host_touch_tap(137, 32);
     pumpWithNet(150);
     TEST_ASSERT_EQ(g_app.currentPage, 0);
 
     // Sort cycle button (A-Z -> Z-A -> Author -> Series -> A-Z)
     TEST_ASSERT_STR_EQ(g_app.currentSort, "title");
-    host_touch_tap(324, 562);
+    host_touch_tap(166, 562);
     pumpWithNet(120);
     TEST_ASSERT_STR_EQ(g_app.currentSort, "title_desc");
-    host_touch_tap(324, 562);
+    host_touch_tap(166, 562);
     pumpWithNet(120);
     TEST_ASSERT_STR_EQ(g_app.currentSort, "author");
-    host_touch_tap(324, 562);
+    host_touch_tap(166, 562);
     pumpWithNet(120);
     TEST_ASSERT_STR_EQ(g_app.currentSort, "series");
-    host_touch_tap(324, 562);
+    host_touch_tap(166, 562);
     pumpWithNet(120);
     TEST_ASSERT_STR_EQ(g_app.currentSort, "title");
 
-    // Podcasts filter button -> 3 podcast cards
-    host_touch_tap(583, 34);
+    // Podcasts filter chip -> 3 podcast cards
+    host_touch_tap(620, 32);
     pumpWithNet(150);
     TEST_ASSERT_STR_EQ(g_app.currentSource, "podcasts");
     TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 3u);
 
-    // Home button -> all 22 cards, page 0
-    host_touch_tap(56, 34);
+    // All chip -> all 22 cards, page 0
+    host_touch_tap(137, 32);
     pumpWithNet(200);
     TEST_ASSERT_STR_EQ(g_app.currentSource, "");
     TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 22u);
     TEST_ASSERT_EQ(g_app.currentPage, 0);
 
     // A-Z rail tap near bottom ('Z') -> jumps to page 2 (Zog)
-    host_touch_tap(1002, 508);
+    host_touch_tap(1002, 504);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 2);
 
     // Jump back to 'A' at top -> page 0
-    host_touch_tap(1002, 80);
+    host_touch_tap(1002, 70);
     pumpWithNet(200);
     TEST_ASSERT_EQ(g_app.currentPage, 0);
     return true;
@@ -163,6 +167,7 @@ static bool test_navigation_filters_and_az_rail() {
 
 static bool test_detail_view_play_and_now_playing() {
     lvgl_port_lock(0);
+    ui_grid_show_tab(1);
     ui_grid_go_to_page(0, -1);
     lvgl_port_unlock();
     host_step_ms(60);
@@ -171,7 +176,7 @@ static bool test_detail_view_play_and_now_playing() {
     std::string expectedId = first->id;
 
     // Tap tile 0 -> opens card detail
-    host_touch_tap(98, 182);
+    host_touch_tap(186, 173);
     pumpWithNet(300);
     TEST_ASSERT(ui_detail_is_open_for(expectedId));
 
@@ -199,10 +204,10 @@ static bool test_detail_view_play_and_now_playing() {
     TEST_ASSERT(sawStart);
 
     // Re-open tile 0, switch to Chapters tab, tap Chapter 1 -> sends chapterKey
-    host_touch_tap(98, 182);
+    host_touch_tap(186, 173);
     pumpWithNet(300);
     TEST_ASSERT(ui_detail_is_open_for(expectedId));
-    host_touch_tap(642, 238);  // Chapters tab
+    host_touch_tap(846, 232);  // Chapters segment
     host_step_ms(80);
     host_http_clear_calls();
     host_touch_tap(580, 298);  // First chapter row
@@ -222,7 +227,7 @@ static bool test_detail_view_play_and_now_playing() {
     TEST_ASSERT(sawChapterStart);
 
     // Series Prev/Next inside Detail: tile 1 ("Bedtime Stories by Mum", Family Bedtime #1) -> Book #2
-    host_touch_tap(294, 182);
+    host_touch_tap(362, 173);
     pumpWithNet(300);
     TEST_ASSERT(ui_detail_is_open_for("card-09"));  // Bedtime Stories by Mum (#1)
     host_touch_tap(307, 520);  // Next Book (#2 Grandpa's Folk Songs = card-19)
@@ -231,46 +236,60 @@ static bool test_detail_view_play_and_now_playing() {
     host_touch_swipe(200, 300, 700, 300);  // Swipe right dismisses Detail
     host_step_ms(120);
     TEST_ASSERT(!ui_detail_is_open_for("card-19"));
+
+    // Tappable Series pill inside Detail filters the grid by that series
+    host_touch_tap(362, 173);
+    pumpWithNet(300);
+    TEST_ASSERT(ui_detail_is_open_for("card-09"));
+    host_touch_tap(510, 180);  // Series pill ("Family Bedtime #1 >")
+    host_step_ms(120);
+    TEST_ASSERT(!ui_detail_is_open_for("card-09"));
+    TEST_ASSERT_STR_EQ(g_app.currentSeries, "Family Bedtime");
+    host_touch_tap(137, 32);   // All filter chip clears series filter
+    host_step_ms(120);
+    TEST_ASSERT(g_app.currentSeries.empty());
     return true;
 }
 
 static bool test_player_browse_and_dev_modals() {
-    // Open Player Controls modal by tapping Now Playing pill
-    host_touch_tap(750, 562);
+    // Open Now Playing stage by tapping Floating Mini-Player pill
+    host_touch_tap(732, 562);
     pumpWithNet(200);
 
     int volBefore = g_app.volume;
-    host_touch_tap(796, 306);  // Volume +
+    host_touch_tap(894, 350);  // Volume +
     pumpWithNet(120);
     TEST_ASSERT(g_app.volume > volBefore);
 
     // Pause then Stop
-    host_touch_tap(344, 442);  // Pause
+    host_touch_tap(514, 230);  // Pause
     pumpWithNet(120);
     TEST_ASSERT(!g_app.isPlaying);
 
-    host_touch_tap(680, 442);  // Stop (also closes modal)
+    host_touch_tap(794, 230);  // Stop (also closes Now Playing stage)
     pumpWithNet(150);
     TEST_ASSERT(g_app.nowPlayingId.empty());
 
-    // Verify tapping outside Player Controls scrim dismisses it safely without opening underlying grid tiles.
-    host_touch_tap(750, 562);
+    // Verify tapping outside Now Playing scrim dismisses it safely without opening underlying grid tiles.
+    host_touch_tap(732, 562);
     host_step_ms(120);
-    host_touch_tap(40, 300);  // Outside centered 680x400 modal
+    host_touch_tap(40, 300);  // Outside centered 880x500 modal
     host_step_ms(120);
     TEST_ASSERT(!ui_detail_is_open_for(app_state_visible_card(0)->id));
 
-    // Open 2-pane Browse modal, switch to Authors tab, Close
-    host_touch_tap(696, 34);
+    // Switch to inline Series & Authors split views via Navigation Rail, then back to Home & Library
+    host_touch_tap(48, 242);  // Series tab
     host_step_ms(100);
-    host_touch_tap(464, 34);  // Authors tab
+    host_touch_tap(48, 332);  // Authors tab
     host_step_ms(100);
-    host_touch_tap(958, 34);  // Close
+    host_touch_tap(48, 62);   // Editorial Home tab
+    host_step_ms(100);
+    host_touch_tap(48, 152);  // Back to Library tab
     host_step_ms(100);
 
     // Open Developer modal via 5 rapid taps on top-right status zone, then Close
     for (int i = 0; i < 5; i++) {
-        host_touch_tap(976, 34);
+        host_touch_tap(976, 30);
     }
     host_step_ms(100);
     // Close button in devModal (860x520 centered at (82,40), pad 24 -> button at x=106..386, y=482..530)
@@ -356,6 +375,7 @@ static bool test_auth_qr_and_wake_touch_swallow() {
     fixtures::installDefaultHttpMocks();
     board_touch_note_activity();
     lvgl_port_lock(0);
+    ui_grid_show_tab(1);
     ui_grid_go_to_page(0, -1);
     lvgl_port_unlock();
     host_step_ms(80);
@@ -374,7 +394,7 @@ static bool test_auth_qr_and_wake_touch_swallow() {
 
     // Tap directly over tile 0 while screen is off:
     // screen MUST wake up, AND tile 0 detail view MUST NOT open!
-    host_touch_tap(98, 182);
+    host_touch_tap(186, 173);
     host_step_ms(260);
     TEST_ASSERT(!board_screen_is_off());
     TEST_ASSERT(board_backlight_get() > 0);

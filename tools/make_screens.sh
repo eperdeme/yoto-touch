@@ -9,6 +9,7 @@ bash "$EMU_DIR/build.sh"
 mkdir -p "$OUT_DIR"
 
 SHOTS=(
+  home
   grid
   detail
   player

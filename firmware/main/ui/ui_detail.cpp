@@ -21,20 +21,21 @@ static std::string s_cardId;
 static std::string s_seriesName;
 static lv_timer_t *s_fetchTimer = nullptr;
 
+static lv_obj_t *s_coverWrap = nullptr;
 static lv_obj_t *s_coverImg = nullptr;
 static uint8_t  *s_coverPixels = nullptr;
 static lv_image_dsc_t s_coverDsc = {};
 
 static lv_obj_t *s_authorLbl = nullptr;
-static lv_obj_t *s_chipsRow = nullptr;
+static lv_obj_t *s_metaRow = nullptr;
 static lv_obj_t *s_tabsRow = nullptr;
 static lv_obj_t *s_tabAboutBtn = nullptr;
+static lv_obj_t *s_tabAboutLbl = nullptr;
 static lv_obj_t *s_tabChaptersBtn = nullptr;
 static lv_obj_t *s_tabChaptersLbl = nullptr;
 static lv_obj_t *s_descBox = nullptr;
 static lv_obj_t *s_descLbl = nullptr;
 static lv_obj_t *s_chaptersBox = nullptr;
-static lv_obj_t *s_seriesBtn = nullptr;
 static lv_obj_t *s_playerTargetLbl = nullptr;
 static lv_obj_t *s_prevSeriesBtn = nullptr;
 static lv_obj_t *s_nextSeriesBtn = nullptr;
@@ -64,17 +65,18 @@ static void dismissDetail() {
         lv_obj_delete_async(s_detail);
         s_detail = nullptr;
     }
+    s_coverWrap = nullptr;
     s_coverImg = nullptr;
     s_authorLbl = nullptr;
-    s_chipsRow = nullptr;
+    s_metaRow = nullptr;
     s_tabsRow = nullptr;
     s_tabAboutBtn = nullptr;
+    s_tabAboutLbl = nullptr;
     s_tabChaptersBtn = nullptr;
     s_tabChaptersLbl = nullptr;
     s_descBox = nullptr;
     s_descLbl = nullptr;
     s_chaptersBox = nullptr;
-    s_seriesBtn = nullptr;
     s_playerTargetLbl = nullptr;
     s_prevSeriesBtn = nullptr;
     s_nextSeriesBtn = nullptr;
@@ -88,15 +90,40 @@ static void dismissDetail() {
 
 static void updateContentTabs() {
     if (s_tabAboutBtn && s_tabChaptersBtn) {
-        lv_obj_set_style_bg_color(
-            s_tabAboutBtn,
-            lv_color_hex(!s_showChaptersTab ? theme::kAccentBlue : theme::kBgElevated), 0);
-        lv_obj_set_style_bg_color(
-            s_tabChaptersBtn,
-            lv_color_hex(s_showChaptersTab ? theme::kAccentBlue : theme::kBgElevated), 0);
+        lv_obj_set_style_bg_color(s_tabAboutBtn, lv_color_hex(theme::kAccentBlue), 0);
+        lv_obj_set_style_bg_opa(
+            s_tabAboutBtn, !s_showChaptersTab ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(s_tabChaptersBtn, lv_color_hex(theme::kAccentBlue), 0);
+        lv_obj_set_style_bg_opa(
+            s_tabChaptersBtn, s_showChaptersTab ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
+    if (s_tabAboutLbl) {
+        lv_obj_set_style_text_color(
+            s_tabAboutLbl,
+            !s_showChaptersTab ? lv_color_white() : lv_color_hex(theme::kTextMuted), 0);
+    }
+    if (s_tabChaptersLbl) {
+        lv_obj_set_style_text_color(
+            s_tabChaptersLbl,
+            s_showChaptersTab ? lv_color_white() : lv_color_hex(theme::kTextMuted), 0);
     }
     if (s_descBox)     lv_obj_set_hidden(s_descBox, s_showChaptersTab);
     if (s_chaptersBox) lv_obj_set_hidden(s_chaptersBox, !s_showChaptersTab);
+}
+
+static void updateContentLayout(bool hasTabs) {
+    if (s_tabsRow) {
+        lv_obj_set_hidden(s_tabsRow, !hasTabs);
+    }
+    if (s_descBox) {
+        if (hasTabs) {
+            lv_obj_set_size(s_descBox, 548, 218);
+            lv_obj_align(s_descBox, LV_ALIGN_TOP_LEFT, 0, 196);
+        } else {
+            lv_obj_set_size(s_descBox, 548, 270);
+            lv_obj_align(s_descBox, LV_ALIGN_TOP_LEFT, 0, 144);
+        }
+    }
 }
 
 static void populateChaptersList() {
@@ -191,55 +218,91 @@ static void refreshSeriesNavButtons(const std::string &seriesName) {
     }
 }
 
-static void addChip(lv_obj_t *row, const char *icon, const char *text, uint32_t bg) {
-    lv_obj_t *chip = lv_obj_create(row);
-    lv_obj_set_size(chip, LV_SIZE_CONTENT, 38);
-    lv_obj_set_style_bg_color(chip, lv_color_hex(bg), 0);
-    lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(chip, 19, 0);
-    lv_obj_set_style_border_width(chip, 0, 0);
-    lv_obj_set_style_pad_hor(chip, 14, 0);
-    lv_obj_set_style_pad_ver(chip, 4, 0);
-    lv_obj_set_scrollable(chip, false);
+static void populateMetaRow(const std::string &series, int seqNum, int duration,
+                            int chapterCount, bool hasSelectableChapters,
+                            const std::string &genre, const CardMeta *known) {
+    if (!s_metaRow) return;
+    lv_obj_clean(s_metaRow);
 
-    lv_obj_t *l = lv_label_create(chip);
-    std::string txt = std::string(icon) + "  " + text;
-    lv_label_set_text(l, txt.c_str());
-    lv_obj_set_style_text_color(l, lv_color_white(), 0);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
-    lv_obj_center(l);
-}
+    bool seriesNavigable = !series.empty() && app_state_series_count(series) >= 2;
+    if (seriesNavigable) {
+        lv_obj_t *sb = lv_button_create(s_metaRow);
+        lv_obj_set_size(sb, LV_SIZE_CONTENT, 34);
+        lv_obj_set_style_radius(sb, 17, 0);
+        lv_obj_set_style_shadow_width(sb, 0, 0);
+        lv_obj_set_style_pad_hor(sb, 12, 0);
+        lv_obj_set_style_pad_ver(sb, 0, 0);
+        lv_obj_set_style_bg_color(sb, lv_color_hex(theme::kAccentPurple), 0);
+        lv_obj_set_style_bg_opa(sb, LV_OPA_30, 0);
+        lv_obj_set_style_bg_opa(sb, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(sb, 1, 0);
+        lv_obj_set_style_border_color(sb, lv_color_hex(theme::kAccentPurple), 0);
+        lv_obj_add_event_cb(sb, [](lv_event_t *) {
+            if (!s_seriesName.empty()) {
+                g_app.currentSeries = s_seriesName;
+                g_app.currentAuthor.clear();
+                g_app.currentSource.clear();
+                dismissDetail();
+                ui_grid_show_tab(1);
+                ui_grid_apply_view(0);
+            }
+        }, LV_EVENT_CLICKED, nullptr);
 
-static void populateChips(const std::string &series, int seqNum, int duration,
-                          int chapters, const std::string &genre,
-                          const CardMeta *known) {
-    if (!s_chipsRow) return;
-    lv_obj_clean(s_chipsRow);
+        lv_obj_t *sl = lv_label_create(sb);
+        if (seqNum > 0) {
+            lv_label_set_text_fmt(sl, LV_SYMBOL_LIST "  %s #%d  " LV_SYMBOL_RIGHT,
+                                  series.c_str(), seqNum);
+        } else {
+            lv_label_set_text_fmt(sl, LV_SYMBOL_LIST "  %s  " LV_SYMBOL_RIGHT,
+                                  series.c_str());
+        }
+        lv_label_set_long_mode(sl, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_max_width(sl, 290, 0);
+        lv_obj_set_style_text_font(sl, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(sl, lv_color_white(), 0);
+        lv_obj_center(sl);
+    }
 
-    if (!series.empty()) {
+    std::string meta;
+    auto appendPart = [&](const std::string &part) {
+        if (part.empty()) return;
+        if (!meta.empty()) meta += "  " LV_SYMBOL_BULLET "  ";
+        meta += part;
+    };
+
+    if (!series.empty() && !seriesNavigable) {
         char buf[96];
         if (seqNum > 0) snprintf(buf, sizeof(buf), "%s #%d", series.c_str(), seqNum);
         else            snprintf(buf, sizeof(buf), "%s", series.c_str());
-        addChip(s_chipsRow, LV_SYMBOL_LIST, buf, theme::kAccentPurple);
+        appendPart(buf);
     }
     if (duration > 0) {
         char buf[32];
         theme::format_duration(duration, buf, sizeof(buf));
-        addChip(s_chipsRow, LV_SYMBOL_AUDIO, buf, theme::kAccentBlue);
+        appendPart(buf);
     }
-    if (chapters > 0) {
+    if (!hasSelectableChapters && chapterCount > 1) {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%d ch", chapters);
-        addChip(s_chipsRow, LV_SYMBOL_DIRECTORY, buf, 0x2F3B4E);
+        snprintf(buf, sizeof(buf), "%d chapters", chapterCount);
+        appendPart(buf);
     }
     if (!genre.empty()) {
-        addChip(s_chipsRow, LV_SYMBOL_LIST, genre.c_str(), 0x2F3B4E);
+        appendPart(genre);
     } else if (known) {
         if (app_state_is_podcast(*known)) {
-            addChip(s_chipsRow, LV_SYMBOL_AUDIO, "Podcast", theme::kAccentAmber);
+            appendPart("Podcast");
         } else if (app_state_is_creative(*known)) {
-            addChip(s_chipsRow, LV_SYMBOL_EDIT, "Creative", theme::kAccentGreen);
+            appendPart("Creative");
         }
+    }
+
+    if (!meta.empty()) {
+        lv_obj_t *ml = lv_label_create(s_metaRow);
+        lv_label_set_text(ml, meta.c_str());
+        lv_label_set_long_mode(ml, LV_LABEL_LONG_DOT);
+        lv_obj_set_flex_grow(ml, 1);
+        lv_obj_set_style_text_font(ml, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(ml, lv_color_hex(theme::kTextMuted), 0);
     }
 }
 
@@ -271,6 +334,17 @@ void ui_detail_on_cover(const std::string &cardId, uint8_t *rgb565, bool ok) {
         lv_obj_center(s_coverImg);
         lv_obj_invalidate(s_coverImg);
     }
+
+    if (cover_cache_get_accent(cardId) == 0) {
+        uint32_t acc = cover_cache_extract_accent_rgb565(
+            rgb565, DETAIL_COVER_SIZE, DETAIL_COVER_SIZE);
+        if (acc != 0) {
+            lv_color_t accent, bgTop;
+            theme::accent_for_card(cardId.c_str(), acc, accent, bgTop);
+            if (s_detail) lv_obj_set_style_bg_color(s_detail, bgTop, 0);
+            if (s_coverWrap) lv_obj_set_style_border_color(s_coverWrap, accent, 0);
+        }
+    }
 }
 
 void ui_detail_on_metadata(const std::string &cardId, const YotoCardDetail &detail) {
@@ -282,7 +356,7 @@ void ui_detail_on_metadata(const std::string &cardId, const YotoCardDetail &deta
         if (!author.empty()) {
             std::string line = std::string(LV_SYMBOL_EDIT "  by ") + author;
             if (!detail.narrator.empty() && detail.narrator != author) {
-                line += "  |  Read by " + detail.narrator;
+                line += "  " LV_SYMBOL_BULLET "  Read by " + detail.narrator;
             }
             lv_label_set_text(s_authorLbl, line.c_str());
         } else {
@@ -290,29 +364,28 @@ void ui_detail_on_metadata(const std::string &cardId, const YotoCardDetail &deta
         }
     }
 
+    s_chapters = detail.chapters;
+    bool hasSelectableChapters = (s_chapters.size() > 1);
+
     std::string series = !detail.series.empty() ? detail.series : (known ? known->series : "");
     int seqNum = (detail.sequenceNumber > 0) ? detail.sequenceNumber : (known ? known->sequenceNumber : -1);
     int dur    = (detail.duration > 0) ? detail.duration : (known ? known->duration : 0);
-    populateChips(series, seqNum, dur, detail.chapterCount, detail.genre, known);
-
     if (!series.empty()) {
         s_seriesName = series;
-        if (s_seriesBtn) {
-            lv_obj_set_hidden(s_seriesBtn, app_state_series_count(series) < 2);
-        }
         refreshSeriesNavButtons(series);
     }
+    populateMetaRow(series, seqNum, dur, detail.chapterCount, hasSelectableChapters,
+                    detail.genre, known);
 
-    s_chapters = detail.chapters;
     if (s_tabsRow && s_tabChaptersLbl) {
-        if (s_chapters.size() > 1) {
-            lv_label_set_text_fmt(s_tabChaptersLbl, "Chapters (%u)", (unsigned)s_chapters.size());
+        if (hasSelectableChapters) {
+            lv_label_set_text_fmt(s_tabChaptersLbl, LV_SYMBOL_LIST "  Chapters (%u)",
+                                  (unsigned)s_chapters.size());
             populateChaptersList();
-            lv_obj_set_hidden(s_tabsRow, false);
         } else {
-            lv_obj_set_hidden(s_tabsRow, true);
             s_showChaptersTab = false;
         }
+        updateContentLayout(hasSelectableChapters);
         updateContentTabs();
     }
 
@@ -337,9 +410,8 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     s_seriesName.clear();
 
     const CardMeta *known = app_state_find_card(cardId);
-    uint16_t hue = theme::hue_for_id(cardId.c_str());
-    lv_color_t accent = lv_color_hsv_to_rgb(hue, 70, 95);
-    lv_color_t bgTop  = lv_color_hsv_to_rgb(hue, 38, 16);
+    lv_color_t accent, bgTop;
+    theme::accent_for_card(cardId.c_str(), cover_cache_get_accent(cardId), accent, bgTop);
 
     s_detail = lv_obj_create(lv_screen_active());
     lv_obj_set_size(s_detail, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
@@ -376,19 +448,19 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_center(backLbl);
 
     // Left: 320x320 framed cover + target player pill + series Prev/Next
-    lv_obj_t *coverWrap = lv_obj_create(s_detail);
-    lv_obj_set_size(coverWrap, DETAIL_COVER_SIZE + 24, DETAIL_COVER_SIZE + 24);
-    lv_obj_align(coverWrap, LV_ALIGN_TOP_LEFT, 46, 86);
-    lv_obj_set_style_bg_color(coverWrap, lv_color_hex(theme::kBgCard), 0);
-    lv_obj_set_style_bg_opa(coverWrap, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(coverWrap, 3, 0);
-    lv_obj_set_style_border_color(coverWrap, accent, 0);
-    lv_obj_set_style_radius(coverWrap, 18, 0);
-    lv_obj_set_style_pad_all(coverWrap, 0, 0);
-    lv_obj_set_scrollable(coverWrap, false);
-    lv_obj_set_gesture_bubble(coverWrap, true);
+    s_coverWrap = lv_obj_create(s_detail);
+    lv_obj_set_size(s_coverWrap, DETAIL_COVER_SIZE + 24, DETAIL_COVER_SIZE + 24);
+    lv_obj_align(s_coverWrap, LV_ALIGN_TOP_LEFT, 46, 86);
+    lv_obj_set_style_bg_color(s_coverWrap, lv_color_hex(theme::kBgCard), 0);
+    lv_obj_set_style_bg_opa(s_coverWrap, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_coverWrap, 3, 0);
+    lv_obj_set_style_border_color(s_coverWrap, accent, 0);
+    lv_obj_set_style_radius(s_coverWrap, 18, 0);
+    lv_obj_set_style_pad_all(s_coverWrap, 0, 0);
+    lv_obj_set_scrollable(s_coverWrap, false);
+    lv_obj_set_gesture_bubble(s_coverWrap, true);
 
-    s_coverImg = lv_image_create(coverWrap);
+    s_coverImg = lv_image_create(s_coverWrap);
     lv_obj_set_size(s_coverImg, DETAIL_COVER_SIZE, DETAIL_COVER_SIZE);
     lv_obj_set_style_radius(s_coverImg, 12, 0);
     lv_obj_set_style_clip_corner(s_coverImg, true, 0);
@@ -479,44 +551,52 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_set_width(s_authorLbl, 548);
     lv_obj_set_style_text_color(s_authorLbl, lv_color_hex(theme::kTextPrimary), 0);
     lv_obj_set_style_text_font(s_authorLbl, &lv_font_montserrat_18, 0);
-    lv_obj_align(s_authorLbl, LV_ALIGN_TOP_LEFT, 0, 72);
+    lv_obj_align(s_authorLbl, LV_ALIGN_TOP_LEFT, 0, 66);
 
-    s_chipsRow = lv_obj_create(right);
-    lv_obj_set_size(s_chipsRow, 548, 46);
-    lv_obj_align(s_chipsRow, LV_ALIGN_TOP_LEFT, 0, 102);
-    lv_obj_set_style_bg_opa(s_chipsRow, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_chipsRow, 0, 0);
-    lv_obj_set_style_pad_all(s_chipsRow, 0, 0);
-    lv_obj_set_style_pad_column(s_chipsRow, 10, 0);
-    lv_obj_set_style_pad_row(s_chipsRow, 6, 0);
-    lv_obj_set_flex_flow(s_chipsRow, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_flex_align(s_chipsRow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
-    lv_obj_set_scrollable(s_chipsRow, false);
+    s_metaRow = lv_obj_create(right);
+    lv_obj_set_size(s_metaRow, 548, 36);
+    lv_obj_align(s_metaRow, LV_ALIGN_TOP_LEFT, 0, 96);
+    lv_obj_set_style_bg_opa(s_metaRow, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_metaRow, 0, 0);
+    lv_obj_set_style_pad_all(s_metaRow, 0, 0);
+    lv_obj_set_style_pad_column(s_metaRow, 12, 0);
+    lv_obj_set_flex_flow(s_metaRow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_metaRow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_scrollable(s_metaRow, false);
 
     if (known) {
-        populateChips(known->series, known->sequenceNumber, known->duration, 0, "", known);
+        if (!known->series.empty()) {
+            s_seriesName = known->series;
+        }
+        populateMetaRow(known->series, known->sequenceNumber, known->duration, 0, false, "", known);
     }
 
-    // Segmented tab row (About | Chapters) when card has multiple chapters
+    // Unified segmented tab control (About | Chapters) when card has multiple chapters
     s_tabsRow = lv_obj_create(right);
-    lv_obj_set_size(s_tabsRow, 548, 38);
-    lv_obj_align(s_tabsRow, LV_ALIGN_TOP_LEFT, 0, 154);
-    lv_obj_set_style_bg_opa(s_tabsRow, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(s_tabsRow, 0, 0);
-    lv_obj_set_style_pad_all(s_tabsRow, 0, 0);
-    lv_obj_set_style_pad_column(s_tabsRow, 10, 0);
+    lv_obj_set_size(s_tabsRow, 548, 44);
+    lv_obj_align(s_tabsRow, LV_ALIGN_TOP_LEFT, 0, 144);
+    lv_obj_set_style_bg_color(s_tabsRow, lv_color_hex(theme::kBgBar), 0);
+    lv_obj_set_style_bg_opa(s_tabsRow, LV_OPA_80, 0);
+    lv_obj_set_style_border_width(s_tabsRow, 1, 0);
+    lv_obj_set_style_border_color(s_tabsRow, lv_color_hex(theme::kBorderMuted), 0);
+    lv_obj_set_style_radius(s_tabsRow, 12, 0);
+    lv_obj_set_style_pad_all(s_tabsRow, 4, 0);
+    lv_obj_set_style_pad_column(s_tabsRow, 4, 0);
     lv_obj_set_flex_flow(s_tabsRow, LV_FLEX_FLOW_ROW);
     lv_obj_set_scrollable(s_tabsRow, false);
     lv_obj_set_hidden(s_tabsRow, true);
 
-    auto mkDetailTab = [&](const char *lbl, int w, bool chaptersTab, lv_obj_t **outLbl) {
+    auto mkDetailTab = [&](const char *lbl, bool chaptersTab, lv_obj_t **outLbl) {
         lv_obj_t *b = lv_button_create(s_tabsRow);
-        lv_obj_set_size(b, w, 36);
-        lv_obj_set_style_radius(b, 18, 0);
+        lv_obj_set_height(b, 34);
+        lv_obj_set_flex_grow(b, 1);
+        lv_obj_set_style_radius(b, 9, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_border_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
         lv_obj_t *l = lv_label_create(b);
         lv_label_set_text(l, lbl);
-        lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
         lv_obj_center(l);
         if (outLbl) *outLbl = l;
         lv_obj_add_event_cb(b, [](lv_event_t *e) {
@@ -525,13 +605,13 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
         }, LV_EVENT_CLICKED, chaptersTab ? (void *)1 : nullptr);
         return b;
     };
-    s_tabAboutBtn    = mkDetailTab("About", 116, false, nullptr);
-    s_tabChaptersBtn = mkDetailTab("Chapters", 160, true, &s_tabChaptersLbl);
+    s_tabAboutBtn    = mkDetailTab(LV_SYMBOL_FILE "  About", false, &s_tabAboutLbl);
+    s_tabChaptersBtn = mkDetailTab(LV_SYMBOL_LIST "  Chapters", true, &s_tabChaptersLbl);
 
     // Scrollable description box
     s_descBox = lv_obj_create(right);
-    lv_obj_set_size(s_descBox, 548, 204);
-    lv_obj_align(s_descBox, LV_ALIGN_TOP_LEFT, 0, 200);
+    lv_obj_set_size(s_descBox, 548, 270);
+    lv_obj_align(s_descBox, LV_ALIGN_TOP_LEFT, 0, 144);
     lv_obj_set_style_bg_color(s_descBox, lv_color_hex(theme::kBgBar), 0);
     lv_obj_set_style_bg_opa(s_descBox, LV_OPA_50, 0);
     lv_obj_set_style_border_width(s_descBox, 0, 0);
@@ -550,8 +630,8 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
 
     // Scrollable chapter list box (shares area with s_descBox)
     s_chaptersBox = lv_obj_create(right);
-    lv_obj_set_size(s_chaptersBox, 548, 204);
-    lv_obj_align(s_chaptersBox, LV_ALIGN_TOP_LEFT, 0, 200);
+    lv_obj_set_size(s_chaptersBox, 548, 218);
+    lv_obj_align(s_chaptersBox, LV_ALIGN_TOP_LEFT, 0, 196);
     lv_obj_set_style_bg_color(s_chaptersBox, lv_color_hex(theme::kBgBar), 0);
     lv_obj_set_style_bg_opa(s_chaptersBox, LV_OPA_50, 0);
     lv_obj_set_style_border_width(s_chaptersBox, 0, 0);
@@ -562,12 +642,12 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_set_gesture_bubble(s_chaptersBox, true);
     lv_obj_set_hidden(s_chaptersBox, true);
 
-    // PLAY CTA button
+    // Primary full-width PLAY CTA button
     lv_obj_t *playBtn = lv_button_create(right);
-    lv_obj_set_size(playBtn, 240, 72);
-    lv_obj_align(playBtn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_size(playBtn, 548, 68);
+    lv_obj_align(playBtn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_set_style_bg_color(playBtn, lv_color_hex(theme::kAccentGreen), 0);
-    lv_obj_set_style_radius(playBtn, 36, 0);
+    lv_obj_set_style_radius(playBtn, 34, 0);
     lv_obj_set_style_shadow_width(playBtn, 0, 0);
     lv_obj_add_event_cb(playBtn, [](lv_event_t *) {
         if (s_cardId.empty()) return;
@@ -581,37 +661,11 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_set_style_text_color(playLbl, lv_color_white(), 0);
     lv_obj_center(playLbl);
 
-    // Series filter button
-    s_seriesBtn = lv_button_create(right);
-    lv_obj_set_size(s_seriesBtn, 210, 72);
-    lv_obj_align(s_seriesBtn, LV_ALIGN_BOTTOM_RIGHT, -260, 0);
-    lv_obj_set_style_bg_color(s_seriesBtn, lv_color_hex(theme::kAccentPurple), 0);
-    lv_obj_set_style_radius(s_seriesBtn, 36, 0);
-    lv_obj_set_style_shadow_width(s_seriesBtn, 0, 0);
-    lv_obj_add_event_cb(s_seriesBtn, [](lv_event_t *) {
-        if (!s_seriesName.empty()) {
-            g_app.currentSeries = s_seriesName;
-            g_app.currentAuthor.clear();
-            g_app.currentSource.clear();
-            dismissDetail();
-            ui_grid_apply_view(0);
-        } else {
-            dismissDetail();
-            ui_modals_open_browse(false);
-        }
-    }, LV_EVENT_CLICKED, nullptr);
-    lv_obj_t *serLbl = lv_label_create(s_seriesBtn);
-    lv_label_set_text(serLbl, LV_SYMBOL_LIST "  Series");
-    lv_obj_set_style_text_font(serLbl, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_text_color(serLbl, lv_color_white(), 0);
-    lv_obj_center(serLbl);
+    updateContentLayout(false);
+    updateContentTabs();
 
     if (known && !known->series.empty()) {
-        s_seriesName = known->series;
-        lv_obj_set_hidden(s_seriesBtn, app_state_series_count(known->series) < 2);
         refreshSeriesNavButtons(known->series);
-    } else {
-        lv_obj_set_hidden(s_seriesBtn, true);
     }
 
     s_fetchTimer = lv_timer_create(fetchTimerCb, 20, nullptr);

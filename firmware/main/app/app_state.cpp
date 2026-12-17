@@ -514,6 +514,81 @@ void cover_cache_unlock() {
     if (s_coverMtx) xSemaphoreGive(s_coverMtx);
 }
 
+uint32_t cover_cache_extract_accent_rgb565(const uint8_t *rgb565, int w, int h) {
+    if (!rgb565 || w <= 0 || h <= 0) return 0;
+
+    struct Bucket {
+        uint64_t sumR = 0;
+        uint64_t sumG = 0;
+        uint64_t sumB = 0;
+        uint64_t weight = 0;
+    };
+    Bucket buckets[12];
+
+    for (int y = 0; y < h; y += 4) {
+        const uint8_t *row = rgb565 + (size_t)y * (size_t)w * 2;
+        for (int x = 0; x < w; x += 4) {
+            uint16_t px = (uint16_t)row[x * 2] | ((uint16_t)row[x * 2 + 1] << 8);
+            int r5 = (px >> 11) & 0x1F;
+            int g6 = (px >> 5) & 0x3F;
+            int b5 = px & 0x1F;
+            int r = (r5 << 3) | (r5 >> 2);
+            int g = (g6 << 2) | (g6 >> 4);
+            int b = (b5 << 3) | (b5 >> 2);
+
+            int mx = std::max(r, std::max(g, b));
+            int mn = std::min(r, std::min(g, b));
+            int sat = mx - mn;
+            if (mx < 32 || mn > 224 || sat < 28) continue;
+
+            // Approximate hue bucket 0..11 (30 deg per bucket)
+            int hDeg = 0;
+            if (mx == r) {
+                hDeg = (60 * (g - b)) / sat;
+                if (hDeg < 0) hDeg += 360;
+            } else if (mx == g) {
+                hDeg = 120 + (60 * (b - r)) / sat;
+            } else {
+                hDeg = 240 + (60 * (r - g)) / sat;
+            }
+            if (hDeg < 0) hDeg += 360;
+            int bIdx = (hDeg / 30) % 12;
+            uint64_t wt = (uint64_t)sat;
+            buckets[bIdx].sumR += (uint64_t)r * wt;
+            buckets[bIdx].sumG += (uint64_t)g * wt;
+            buckets[bIdx].sumB += (uint64_t)b * wt;
+            buckets[bIdx].weight += wt;
+        }
+    }
+
+    int best = -1;
+    uint64_t bestW = 0;
+    for (int i = 0; i < 12; i++) {
+        if (buckets[i].weight > bestW) {
+            bestW = buckets[i].weight;
+            best = i;
+        }
+    }
+    if (best < 0 || bestW == 0) return 0;
+
+    uint32_t avgR = (uint32_t)(buckets[best].sumR / bestW);
+    uint32_t avgG = (uint32_t)(buckets[best].sumG / bestW);
+    uint32_t avgB = (uint32_t)(buckets[best].sumB / bestW);
+    uint32_t rgb = ((avgR & 0xFFu) << 16) | ((avgG & 0xFFu) << 8) | (avgB & 0xFFu);
+    return rgb != 0 ? rgb : 0x010101u;
+}
+
+uint32_t cover_cache_get_accent(const std::string &id) {
+    if (id.empty()) return 0;
+    cover_cache_lock();
+    auto it = s_coverCache.find(id);
+    uint32_t acc = (it != s_coverCache.end() && it->second && it->second->hasAccent)
+                       ? it->second->accentRgb
+                       : 0;
+    cover_cache_unlock();
+    return acc;
+}
+
 const lv_image_dsc_t *cover_cache_get_dsc(const std::string &id) {
     cover_cache_lock();
     auto it = s_coverCache.find(id);
@@ -547,6 +622,8 @@ void cover_cache_insert(const std::string &id, uint8_t *alignedRgb565) {
     CachedCover *cv = new CachedCover();
     cv->data = alignedRgb565;
     cv->lastUsed = ++s_lruClock;
+    cv->accentRgb = cover_cache_extract_accent_rgb565(alignedRgb565, THUMB_SIZE, THUMB_SIZE);
+    cv->hasAccent = (cv->accentRgb != 0);
     memset(&cv->dsc, 0, sizeof(cv->dsc));
     cv->dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
     cv->dsc.header.cf = LV_COLOR_FORMAT_RGB565;

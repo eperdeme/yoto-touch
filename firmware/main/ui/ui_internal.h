@@ -10,6 +10,7 @@
 
 // Grid & bars (ui_grid.cpp)
 void ui_grid_create(lv_obj_t *scr);
+void ui_grid_show_tab(int tab);  // 0 = Home, 1 = Library, 2 = Series, 3 = Authors
 void ui_grid_render();
 void ui_grid_apply_view(int targetPage);
 void ui_grid_load_page(int page, int navDir);
@@ -47,3 +48,4 @@ void ui_modals_on_devices(const std::vector<YotoDevice> &devs);
 void ui_modals_on_device_state(const YotoDeviceState &state);
 void ui_modals_open_browse(bool startOnAuthors = false);
 void ui_modals_open_dev();
+void ui_modals_detach_cover_dsc(const lv_image_dsc_t *dsc);
