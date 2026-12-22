@@ -11,6 +11,8 @@ idf_component_register(
         "storage/sd_cache.cpp"
         "net/http_util.cpp"
         "net/yoto_api.cpp"
+        "net/ota_update.cpp"
+        "net/ota_platform_esp.cpp"
         "net/net_task.cpp"
         "ui/ui.cpp"
         "ui/ui_grid.cpp"
@@ -32,6 +34,7 @@ idf_component_register(
         esp_driver_gpio
         esp_timer
         app_update
+        esp_https_ota
         arduinojson
         pngle
 )

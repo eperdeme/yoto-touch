@@ -29,6 +29,7 @@
 #include "app/config.h"
 #include "app/device_config.h"
 #include "net/net_task.h"
+#include "net/ota_update.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
 
@@ -161,10 +162,11 @@ static std::string handleDiagnosticsLine(const std::string &rawLine) {
         app_state_unlock();
 
         std::string dev = sanitizeToken(yotoGetDeviceName());
-        char buf[320];
+        OtaPartitionInfo otaInfo = otaGetPartitionInfo();
+        char buf[360];
         snprintf(buf, sizeof(buf),
                  "YOTO OK SYSINFO fw=%s internal=%u psram=%u cards=%u covers=%u "
-                 "sd_total_mb=%llu sd_free_mb=%llu rssi=%d bl=%u dev=%s",
+                 "sd_total_mb=%llu sd_free_mb=%llu rssi=%d bl=%u dev=%s ota=%s",
                  YOTO_TOUCH_VERSION,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
@@ -174,7 +176,8 @@ static std::string handleDiagnosticsLine(const std::string &rawLine) {
                  (unsigned long long)sdFree,
                  board_wifi_rssi(),
                  (unsigned)bl,
-                 dev.c_str());
+                 dev.c_str(),
+                 otaInfo.runningLabel.c_str());
         return buf;
     }
 
@@ -185,7 +188,7 @@ static std::string handleDiagnosticsLine(const std::string &rawLine) {
             if (parsed > 0) limit = parsed;
         }
         if (limit < 1) limit = 1;
-        if (limit > 100) limit = 100;
+        if (limit > 1000) limit = 1000;
 
         struct MiniCard {
             std::string id;
@@ -227,6 +230,18 @@ static std::string handleDiagnosticsLine(const std::string &rawLine) {
         char footer[96];
         snprintf(footer, sizeof(footer), "LIST count=%u total=%u bytes=%u",
                  (unsigned)sample.size(), (unsigned)totalCards, (unsigned)json.size());
+        streamChunkedReply(json, footer);
+        return "__STREAMED__";
+    }
+
+    if (args == "DUMP LIBRARY") {
+        if (!board_wifi_connected()) return "YOTO ERR offline";
+        std::string json;
+        if (!net_fetch_raw_library(json, 45000)) {
+            return "YOTO ERR fetch_failed";
+        }
+        char footer[96];
+        snprintf(footer, sizeof(footer), "DUMP source=library bytes=%u", (unsigned)json.size());
         streamChunkedReply(json, footer);
         return "__STREAMED__";
     }

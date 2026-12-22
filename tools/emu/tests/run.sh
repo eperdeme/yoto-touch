@@ -17,6 +17,8 @@ echo "=== Running host unit & UI tests (ASan + UBSan) ==="
 "$EMU_DIR/build/test_sd_cache"
 "$EMU_DIR/build/test_app_state"
 "$EMU_DIR/build/test_yoto_api"
+"$EMU_DIR/build/test_ota"
+YOTO_REAL_FIXTURES="${YOTO_REAL_FIXTURES:-$EMU_DIR/fixtures/real}" "$EMU_DIR/build/test_real_fixtures"
 "$EMU_DIR/build/test_ui"
 
 echo "=== Smoke-testing headless --shot renders ==="

@@ -351,6 +351,15 @@ static void fadeBacklightTo(uint32_t target) {
 }
 
 static void tickIdleBacklight() {
+    if (net_ota_in_progress()) {
+        if (board_screen_is_off() || s_screenDimmed) {
+            board_screen_set_off(false);
+            s_screenDimmed = false;
+            fadeBacklightTo(g_app.brightness);
+        }
+        return;
+    }
+
     uint64_t now = nowMs();
     uint64_t last = board_touch_last_activity_ms();
     uint64_t idle = (now > last) ? (now - last) : 0;
@@ -524,9 +533,15 @@ static void uiPollTimerCb(lv_timer_t *) {
         }
     }
 
+    // 7b. OTA firmware update status
+    NetOtaStatus otaSt;
+    if (net_pop_ota_status(otaSt)) {
+        ui_modals_on_ota_status(otaSt);
+    }
+
     // 8. Background page prefetch (current +- 1 page)
     uint32_t now = (uint32_t)nowMs();
-    if (!g_app.libraryCards.empty() && !ui_grid_is_loading() && !ui_grid_has_pending_page() &&
+    if (!net_ota_in_progress() && !g_app.libraryCards.empty() && !ui_grid_is_loading() && !ui_grid_has_pending_page() &&
         (now - s_lastPrefetchMs > 250)) {
         s_lastPrefetchMs = now;
         int p = nextPrefetchPage();
@@ -536,7 +551,7 @@ static void uiPollTimerCb(lv_timer_t *) {
     }
 
     // 8b. Periodic live player-state poll (every 25s while awake)
-    if (!g_app.libraryCards.empty() && !board_screen_is_off() && !s_screenDimmed &&
+    if (!net_ota_in_progress() && !g_app.libraryCards.empty() && !board_screen_is_off() && !s_screenDimmed &&
         board_wifi_connected() && !s_authOverlay && (now - s_lastDevPollMs > 25000)) {
         s_lastDevPollMs = now;
         net_fetch_device_state();

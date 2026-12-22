@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "lvgl.h"
+#include "net/net_task.h"
 #include "net/yoto_api.h"
 
 // Grid & bars (ui_grid.cpp)
@@ -50,4 +51,6 @@ void ui_modals_on_device_state(const YotoDeviceState &state);
 void ui_modals_open_browse(bool startOnAuthors = false);
 void ui_modals_open_settings();
 void ui_modals_open_dev();
+void ui_modals_open_ota();
+void ui_modals_on_ota_status(const NetOtaStatus &st);
 void ui_modals_detach_cover_dsc(const lv_image_dsc_t *dsc);

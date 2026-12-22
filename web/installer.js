@@ -16,6 +16,7 @@ let selectedEditionId = 'stable';
 const releaseBodyByTag = new Map();
 let lastRawDumpJson = '';
 let lastDumpMeta = { id: 'card', source: 'sd' };
+let lastBoardFw = '';
 
 function appendLog(msg) {
   const box = byId('serial-log');
@@ -71,6 +72,7 @@ function setControlsEnabled(enabled) {
   byId('reboot-btn').disabled = !enabled;
   byId('clear-btn').disabled = !enabled;
   byId('diag-load-btn').disabled = !enabled;
+  byId('diag-export-btn').disabled = !enabled;
   if (!enabled) {
     setDiagCardsEnabled(false);
   } else {
@@ -596,6 +598,7 @@ function parseKv(reply) {
 async function pingBoard() {
   const reply = await sendCommand('YOTO PING', 3500);
   const kv = parseKv(reply);
+  lastBoardFw = kv.fw || '';
   const summary = `v${kv.fw || '?'} · Wi-Fi: ${kv.wifi === '1' ? `connected (${kv.ip || '-'})` : (kv.has_wifi === '1' ? 'configured' : 'not set')} · Client ID: ${kv.has_client === '1' ? 'configured' : 'not set'}`;
   byId('board-summary').textContent = summary;
   const pill = byId('conn-state');
@@ -787,12 +790,64 @@ async function handleDiagDump(source) {
   }
 }
 
+async function handleDiagExportLibrary() {
+  const btn = byId('diag-export-btn');
+  const includeContent = Boolean(byId('diag-export-content')?.checked);
+  const box = byId('diag-json');
+  btn.disabled = true;
+  setDiagCardsEnabled(false);
+  try {
+    box.textContent = 'Fetching full /card/family/library JSON from device (may take a minute for large libraries)...';
+    const libRes = await sendCommandWithData('YOTO DUMP LIBRARY', 180000);
+    if (!libRes.data) throw new Error('device returned an empty library');
+    const out = {
+      exportedAt: new Date().toISOString(),
+      firmware: lastBoardFw,
+      library: JSON.parse(libRes.data),
+    };
+
+    if (includeContent) {
+      const listRes = await sendCommandWithData('YOTO LIST 1000', 30000);
+      const cards = listRes.data ? JSON.parse(listRes.data) : [];
+      out.content = {};
+      out.contentErrors = {};
+      for (let i = 0; i < cards.length; i++) {
+        const id = cards[i].id;
+        box.textContent = `Fetching live /content/ ${i + 1}/${cards.length}: ${cards[i].title || id}`;
+        try {
+          const res = await sendCommandWithData(`YOTO DUMP LIVE ${id}`, 20000);
+          out.content[id] = res.data ? JSON.parse(res.data) : null;
+        } catch (err) {
+          out.contentErrors[id] = err.message;
+        }
+        // Be gentle with the Yoto API between per-card requests.
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+
+    lastRawDumpJson = JSON.stringify(out);
+    lastDumpMeta = { id: 'library', source: includeContent ? 'full-export' : 'export' };
+    refreshDumpPreview();
+    const nCards = Array.isArray(out.library?.cards) ? out.library.cards.length : '?';
+    const nContent = out.content ? Object.keys(out.content).length : 0;
+    setCfgStatus('ok', `Exported library (${nCards} cards, ${libRes.data.length} bytes)` +
+      (includeContent ? ` + ${nContent} /content/ blobs` : '') + '. Use Download .json to save.');
+  } catch (err) {
+    box.textContent = `Library export failed: ${err.message}`;
+    setCfgStatus('err', `Library export failed: ${err.message}`);
+  } finally {
+    btn.disabled = !writer;
+    setDiagCardsEnabled(Boolean(writer && byId('diag-card-select')?.value));
+  }
+}
+
 byId('connect-btn').addEventListener('click', connectBoard);
 byId('disconnect-btn').addEventListener('click', () => disconnectSerial(false));
 byId('cfg-form').addEventListener('submit', handleSave);
 byId('reboot-btn').addEventListener('click', handleReboot);
 byId('clear-btn').addEventListener('click', handleClearConfig);
 byId('diag-load-btn').addEventListener('click', handleDiagLoad);
+byId('diag-export-btn').addEventListener('click', handleDiagExportLibrary);
 byId('diag-sd-btn').addEventListener('click', () => handleDiagDump('sd'));
 byId('diag-live-btn').addEventListener('click', () => handleDiagDump('live'));
 byId('diag-redact').addEventListener('change', refreshDumpPreview);

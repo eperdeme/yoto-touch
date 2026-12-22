@@ -7,6 +7,7 @@
 #include "app/device_config.h"
 #include "board/board.h"
 #include "net/net_task.h"
+#include "net/ota_update.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
 #include "ui/ui.h"
@@ -39,5 +40,6 @@ extern "C" void app_main(void) {
     board_backlight_set(g_app.brightness);
 
     net_task_start();
+    otaConfirmRunningApp();
     ESP_LOGI(TAG, "boot complete");
 }

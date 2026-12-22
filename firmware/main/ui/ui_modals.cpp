@@ -22,6 +22,7 @@
 #include "app/config.h"
 #include "board/board.h"
 #include "net/net_task.h"
+#include "net/ota_update.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
 
@@ -777,6 +778,8 @@ static void populateDevTelemetry() {
     char ip[24] = "";
     board_wifi_ip(ip, sizeof(ip));
     addLine("Hardware: CrowPanel 9\" ESP32-P4 v%s (IDF %s)\n", YOTO_TOUCH_VERSION, esp_get_idf_version());
+    OtaPartitionInfo otaInfo = otaGetPartitionInfo();
+    addLine("OTA: %s (%s)\n", otaInfo.runningLabel.c_str(), otaInfo.stateLabel.c_str());
     addLine("WiFi: %s  IP=%s  RSSI=%d dBm\n",
             board_wifi_connected() ? "connected" : "offline",
             ip[0] ? ip : "-", board_wifi_rssi());
@@ -892,9 +895,9 @@ void ui_modals_open_dev() {
         app_state_save_brightness();
     }, LV_EVENT_RELEASED, nullptr);
 
-    auto mkActionBtn = [&](const char *txt, int y, lv_event_cb_t cb, uint32_t col, uint32_t txtCol) {
+    auto mkActionBtn = [&](const char *txt, int y, int h, lv_event_cb_t cb, uint32_t col, uint32_t txtCol) {
         lv_obj_t *b = lv_button_create(s_devModal);
-        lv_obj_set_size(b, 280, 48);
+        lv_obj_set_size(b, 280, h);
         lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
         lv_obj_set_style_radius(b, 12, 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
@@ -907,28 +910,33 @@ void ui_modals_open_dev() {
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
     };
 
-    mkActionBtn("Refresh Library", 132, [](lv_event_t *) {
+    mkActionBtn("Refresh Library", 132, 44, [](lv_event_t *) {
         net_fetch_manifest();
         dismissDevModal();
     }, p.accentPrimary, 0xFFFFFFu);
 
-    mkActionBtn("Refresh Telemetry", 190, [](lv_event_t *) {
+    mkActionBtn("Refresh Telemetry", 184, 44, [](lv_event_t *) {
         net_fetch_devices();
         populateDevTelemetry();
     }, p.bgElevated, p.textPrimary);
 
-    mkActionBtn("Sign Out (Re-pair)", 248, [](lv_event_t *) {
+    mkActionBtn("Check for Updates", 236, 44, [](lv_event_t *) {
+        dismissDevModal();
+        ui_modals_open_ota();
+    }, theme::kAccentGreen, 0xFFFFFFu);
+
+    mkActionBtn("Sign Out (Re-pair)", 288, 44, [](lv_event_t *) {
         dismissDevModal();
         net_sign_out();
     }, theme::kAccentAmber, 0xFFFFFFu);
 
-    mkActionBtn("Wipe SD Cache & Reboot", 306, [](lv_event_t *) {
+    mkActionBtn("Wipe SD Cache & Reboot", 340, 44, [](lv_event_t *) {
         cover_cache_clear(ui_grid_detach_cover_dsc);
         sdcache::purge();
         esp_restart();
     }, theme::kAccentRed, 0xFFFFFFu);
 
-    mkActionBtn("Close", 418, [](lv_event_t *) { dismissDevModal(); }, p.bgElevated, p.textPrimary);
+    mkActionBtn("Close", 418, 48, [](lv_event_t *) { dismissDevModal(); }, p.bgElevated, p.textPrimary);
 
     // Right column: live telemetry panel
     lv_obj_t *logBox = lv_obj_create(s_devModal);
@@ -947,4 +955,245 @@ void ui_modals_open_dev() {
     lv_obj_set_style_text_color(s_devLog, lv_color_hex(p.textPrimary), 0);
     lv_obj_set_style_text_line_space(s_devLog, 6, 0);
     populateDevTelemetry();
+}
+
+// =====================================================================
+// 4. Firmware Update (OTA) Modal
+// =====================================================================
+
+static lv_obj_t *s_otaBackdrop = nullptr;
+static lv_obj_t *s_otaModal = nullptr;
+static lv_obj_t *s_otaVerLbl = nullptr;
+static lv_obj_t *s_otaStatusLbl = nullptr;
+static lv_obj_t *s_otaBar = nullptr;
+static lv_obj_t *s_otaWarnLbl = nullptr;
+static lv_obj_t *s_otaPrimaryBtn = nullptr;
+static lv_obj_t *s_otaPrimaryLbl = nullptr;
+static lv_obj_t *s_otaCloseBtn = nullptr;
+static NetOtaStatus s_otaModalState;
+
+static bool isOtaBusyState(OtaState st) {
+    return st == OtaState::Downloading || st == OtaState::Verifying || st == OtaState::Rebooting;
+}
+
+static void dismissOtaModal() {
+    if (s_otaBackdrop) {
+        lv_obj_delete_async(s_otaBackdrop);
+        s_otaBackdrop = nullptr;
+    }
+    s_otaModal = nullptr;
+    s_otaVerLbl = nullptr;
+    s_otaStatusLbl = nullptr;
+    s_otaBar = nullptr;
+    s_otaWarnLbl = nullptr;
+    s_otaPrimaryBtn = nullptr;
+    s_otaPrimaryLbl = nullptr;
+    s_otaCloseBtn = nullptr;
+}
+
+static void renderOtaModalState() {
+    if (!s_otaModal) return;
+    const auto &p = theme::current();
+    const NetOtaStatus &st = s_otaModalState;
+    bool busy = isOtaBusyState(st.state);
+
+    if (s_otaVerLbl) {
+        if (!st.latestVersion.empty() && st.state == OtaState::Available) {
+            lv_label_set_text_fmt(s_otaVerLbl, "Current: v%s   ->   Latest: v%s",
+                                  YOTO_TOUCH_VERSION, st.latestVersion.c_str());
+        } else {
+            lv_label_set_text_fmt(s_otaVerLbl, "Current version: v%s", YOTO_TOUCH_VERSION);
+        }
+    }
+
+    if (s_otaStatusLbl) {
+        std::string txt = st.message;
+        if (txt.empty()) {
+            switch (st.state) {
+            case OtaState::Idle:        txt = "Ready to check for updates."; break;
+            case OtaState::Checking:    txt = "Checking for updates..."; break;
+            case OtaState::UpToDate:    txt = "You are up to date."; break;
+            case OtaState::Available:   txt = "A new firmware version is available."; break;
+            case OtaState::Downloading: txt = "Downloading firmware..."; break;
+            case OtaState::Verifying:   txt = "Verifying firmware..."; break;
+            case OtaState::Rebooting:   txt = "Update installed! Rebooting..."; break;
+            case OtaState::Error:       txt = "Update failed."; break;
+            }
+        }
+        lv_label_set_text(s_otaStatusLbl, txt.c_str());
+        uint32_t col = p.textPrimary;
+        if (st.state == OtaState::Error) col = theme::kAccentRed;
+        else if (st.state == OtaState::UpToDate || st.state == OtaState::Rebooting) col = theme::kAccentGreen;
+        else if (st.state == OtaState::Available) col = p.accentPrimary;
+        lv_obj_set_style_text_color(s_otaStatusLbl, lv_color_hex(col), 0);
+    }
+
+    if (s_otaBar) {
+        lv_obj_set_hidden(s_otaBar, !busy);
+        int barVal = (st.percent >= 0) ? std::min(100, st.percent) : 0;
+        lv_bar_set_value(s_otaBar, barVal, LV_ANIM_OFF);
+    }
+
+    if (s_otaWarnLbl) {
+        lv_obj_set_hidden(s_otaWarnLbl, !busy);
+    }
+
+    if (s_otaCloseBtn) {
+        lv_obj_set_hidden(s_otaCloseBtn, busy);
+    }
+
+    if (s_otaPrimaryBtn && s_otaPrimaryLbl) {
+        bool showPrimary = false;
+        const char *btnText = "Check Again";
+        uint32_t btnColor = p.accentPrimary;
+
+        if (st.state == OtaState::Available) {
+            showPrimary = true;
+            btnText = "Install Update";
+            btnColor = theme::kAccentGreen;
+        } else if (st.state == OtaState::Error) {
+            showPrimary = true;
+            btnText = "Retry";
+            btnColor = p.accentPrimary;
+        } else if (st.state == OtaState::Idle || st.state == OtaState::UpToDate) {
+            showPrimary = true;
+            btnText = "Check Again";
+            btnColor = p.accentPrimary;
+        }
+
+        lv_obj_set_hidden(s_otaPrimaryBtn, !showPrimary);
+        lv_label_set_text(s_otaPrimaryLbl, btnText);
+        lv_obj_set_style_bg_color(s_otaPrimaryBtn, lv_color_hex(btnColor), 0);
+    }
+}
+
+void ui_modals_on_ota_status(const NetOtaStatus &st) {
+    s_otaModalState = st;
+    if (s_otaModal) {
+        renderOtaModalState();
+    }
+}
+
+void ui_modals_open_ota() {
+    if (s_otaModal) return;
+    const auto &p = theme::current();
+
+    s_otaModalState = net_get_ota_status();
+
+    s_otaBackdrop = lv_obj_create(lv_screen_active());
+    lv_obj_set_size(s_otaBackdrop, BOARD_LCD_H_RES, BOARD_LCD_V_RES);
+    lv_obj_align(s_otaBackdrop, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(s_otaBackdrop, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_otaBackdrop, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_otaBackdrop, 0, 0);
+    lv_obj_set_style_radius(s_otaBackdrop, 0, 0);
+    lv_obj_set_style_pad_all(s_otaBackdrop, 0, 0);
+    lv_obj_set_scrollable(s_otaBackdrop, false);
+    lv_obj_set_clickable(s_otaBackdrop, true);
+    lv_obj_set_gesture_bubble(s_otaBackdrop, false);
+    lv_obj_add_event_cb(s_otaBackdrop, [](lv_event_t *e) {
+        if (lv_event_get_target(e) == lv_event_get_current_target(e) &&
+            !isOtaBusyState(s_otaModalState.state)) {
+            dismissOtaModal();
+        }
+    }, LV_EVENT_CLICKED, nullptr);
+
+    s_otaModal = lv_obj_create(s_otaBackdrop);
+    lv_obj_set_size(s_otaModal, 640, 340);
+    lv_obj_center(s_otaModal);
+    lv_obj_set_style_bg_color(s_otaModal, lv_color_hex(p.bgBar), 0);
+    lv_obj_set_style_bg_opa(s_otaModal, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_otaModal, lv_color_hex(p.borderMuted), 0);
+    lv_obj_set_style_border_width(s_otaModal, 1, 0);
+    lv_obj_set_style_radius(s_otaModal, 24, 0);
+    lv_obj_set_style_pad_all(s_otaModal, 28, 0);
+    lv_obj_set_scrollable(s_otaModal, false);
+
+    lv_obj_t *title = lv_label_create(s_otaModal);
+    lv_label_set_text(title, LV_SYMBOL_DOWNLOAD "  Firmware Update");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(p.textPrimary), 0);
+    lv_obj_set_pos(title, 0, 0);
+
+    s_otaVerLbl = lv_label_create(s_otaModal);
+    lv_obj_set_style_text_font(s_otaVerLbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_otaVerLbl, lv_color_hex(p.textMuted), 0);
+    lv_obj_set_pos(s_otaVerLbl, 0, 44);
+
+    s_otaStatusLbl = lv_label_create(s_otaModal);
+    lv_obj_set_width(s_otaStatusLbl, 584);
+    lv_label_set_long_mode(s_otaStatusLbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(s_otaStatusLbl, &lv_font_montserrat_18, 0);
+    lv_obj_set_style_text_color(s_otaStatusLbl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_set_pos(s_otaStatusLbl, 0, 92);
+
+    s_otaBar = lv_bar_create(s_otaModal);
+    lv_obj_set_size(s_otaBar, 584, 18);
+    lv_obj_set_pos(s_otaBar, 0, 152);
+    lv_bar_set_range(s_otaBar, 0, 100);
+    lv_obj_set_style_radius(s_otaBar, 9, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_otaBar, 9, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_otaBar, lv_color_hex(p.bgElevated), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_otaBar, lv_color_hex(theme::kAccentGreen), LV_PART_INDICATOR);
+
+    s_otaWarnLbl = lv_label_create(s_otaModal);
+    lv_label_set_text(s_otaWarnLbl, "Do not unplug power during update.");
+    lv_obj_set_style_text_font(s_otaWarnLbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_otaWarnLbl, lv_color_hex(theme::kAccentAmber), 0);
+    lv_obj_set_pos(s_otaWarnLbl, 0, 184);
+
+    s_otaCloseBtn = lv_button_create(s_otaModal);
+    lv_obj_set_size(s_otaCloseBtn, 140, 48);
+    lv_obj_align(s_otaCloseBtn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(s_otaCloseBtn, lv_color_hex(p.bgElevated), 0);
+    lv_obj_set_style_radius(s_otaCloseBtn, 24, 0);
+    lv_obj_set_style_shadow_width(s_otaCloseBtn, 0, 0);
+    lv_obj_add_event_cb(s_otaCloseBtn, [](lv_event_t *) {
+        if (!isOtaBusyState(s_otaModalState.state)) {
+            dismissOtaModal();
+        }
+    }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *cl = lv_label_create(s_otaCloseBtn);
+    lv_label_set_text(cl, "Close");
+    lv_obj_set_style_text_font(cl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(cl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_center(cl);
+
+    s_otaPrimaryBtn = lv_button_create(s_otaModal);
+    lv_obj_set_size(s_otaPrimaryBtn, 220, 48);
+    lv_obj_align(s_otaPrimaryBtn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+    lv_obj_set_style_bg_color(s_otaPrimaryBtn, lv_color_hex(p.accentPrimary), 0);
+    lv_obj_set_style_radius(s_otaPrimaryBtn, 24, 0);
+    lv_obj_set_style_shadow_width(s_otaPrimaryBtn, 0, 0);
+    lv_obj_add_event_cb(s_otaPrimaryBtn, [](lv_event_t *) {
+        if (s_otaModalState.state == OtaState::Available) {
+            std::string url = s_otaModalState.firmwareUrl;
+            std::string ver = s_otaModalState.latestVersion;
+            s_otaModalState.state = OtaState::Downloading;
+            s_otaModalState.percent = 0;
+            s_otaModalState.message = "Starting download...";
+            renderOtaModalState();
+            net_ota_install(url, ver);
+        } else if (!isOtaBusyState(s_otaModalState.state) &&
+                   s_otaModalState.state != OtaState::Checking) {
+            s_otaModalState.state = OtaState::Checking;
+            s_otaModalState.message = "Checking for updates...";
+            renderOtaModalState();
+            net_ota_check();
+        }
+    }, LV_EVENT_CLICKED, nullptr);
+    s_otaPrimaryLbl = lv_label_create(s_otaPrimaryBtn);
+    lv_label_set_text(s_otaPrimaryLbl, "Check Again");
+    lv_obj_set_style_text_font(s_otaPrimaryLbl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(s_otaPrimaryLbl, lv_color_white(), 0);
+    lv_obj_center(s_otaPrimaryLbl);
+
+    renderOtaModalState();
+
+    if (!isOtaBusyState(s_otaModalState.state) && s_otaModalState.state != OtaState::Checking) {
+        s_otaModalState.state = OtaState::Checking;
+        s_otaModalState.message = "Checking for updates...";
+        renderOtaModalState();
+        net_ota_check();
+    }
 }

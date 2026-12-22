@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "net/ota_update.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
 
@@ -25,11 +26,16 @@ void net_fetch_detail(const std::string &cardId);
 void net_fetch_detail_cover(const std::string &cardId);
 void net_fill_cover(int libraryIndex);
 void net_sign_out();
+void net_ota_check();
+void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion);
+bool net_ota_in_progress();
 
 // Blocking helper (safe from console/non-UI tasks): asks Core-0 netTask to fetch
 // GET /content/{cardId} and returns the raw JSON response.
 bool net_fetch_raw_content(const std::string &cardId, std::string &outJson,
                            uint32_t timeoutMs = 12000);
+// Blocking helper: raw GET /card/family/library JSON (full library export).
+bool net_fetch_raw_library(std::string &outJson, uint32_t timeoutMs = 45000);
 
 // Non-blocking mailbox pollers (called from LVGL UI thread on Core 1)
 bool net_needs_setup();
@@ -49,3 +55,17 @@ struct NetToast {
 
 bool net_pop_cache_fill(int &outIndex, bool &outSaved);
 bool net_pop_toast(NetToast &outToast);
+
+struct NetOtaStatus {
+    OtaState state = OtaState::Idle;
+    int percent = 0;
+    uint32_t downloadedBytes = 0;
+    uint32_t totalBytes = 0;
+    std::string currentVersion;
+    std::string latestVersion;
+    std::string firmwareUrl;
+    std::string message;
+};
+
+bool net_pop_ota_status(NetOtaStatus &outStatus);
+NetOtaStatus net_get_ota_status();

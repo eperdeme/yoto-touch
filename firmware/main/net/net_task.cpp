@@ -12,6 +12,7 @@
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 
 #include "app/app_state.h"
 #include "app/config.h"
@@ -19,6 +20,7 @@
 #include "app/psram.h"
 #include "board/board.h"
 #include "net/http_util.h"
+#include "net/ota_update.h"
 #include "net/yoto_api.h"
 #include "storage/sd_cache.h"
 
@@ -37,7 +39,10 @@ enum NetCmd : uint8_t {
     NET_FETCH_DETAIL,
     NET_FETCH_DETAIL_COVER,
     NET_DUMP_CONTENT,
+    NET_DUMP_LIBRARY,
     NET_SIGN_OUT,
+    NET_OTA_CHECK,
+    NET_OTA_INSTALL,
 };
 
 struct NetRequest {
@@ -94,6 +99,12 @@ static bool s_cacheFillSaved = false;
 
 static bool s_toastReady = false;
 static NetToast s_toast;
+
+static std::atomic<bool> s_otaInProgress{false};
+static bool s_otaStatusReady = false;
+static NetOtaStatus s_otaStatus;
+static std::string s_otaPendingUrl;
+static std::string s_otaPendingVersion;
 
 static std::atomic<int> s_dumpSeq{0};
 static int s_dumpDoneSeq = 0;
@@ -484,9 +495,12 @@ static void handleCommand(const NetRequest &req) {
         if (!ok && pixels) heap_caps_free(pixels);
         break;
     }
-    case NET_DUMP_CONTENT: {
+    case NET_DUMP_CONTENT:
+    case NET_DUMP_LIBRARY: {
         std::string raw;
-        bool ok = board_wifi_connected() && yotoFetchRawContentJson(req.strArg, raw);
+        bool ok = board_wifi_connected() &&
+                  (req.cmd == NET_DUMP_LIBRARY ? yotoFetchRawLibraryJson(raw)
+                                               : yotoFetchRawContentJson(req.strArg, raw));
         xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
         s_dumpJson = ok ? std::move(raw) : std::string();
         s_dumpOk = ok;
@@ -505,6 +519,159 @@ static void handleCommand(const NetRequest &req) {
             syncLibraryNow();
         }
         break;
+    case NET_OTA_CHECK: {
+        NetOtaStatus st;
+        st.currentVersion = YOTO_TOUCH_VERSION;
+        if (!board_wifi_connected()) {
+            st.state = OtaState::Error;
+            st.message = "Wi-Fi is offline";
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_otaStatus = st;
+            s_otaStatusReady = true;
+            xSemaphoreGive(s_mboxMtx);
+            break;
+        }
+        st.state = OtaState::Checking;
+        st.message = "Checking for updates...";
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_otaStatus = st;
+        s_otaStatusReady = true;
+        xSemaphoreGive(s_mboxMtx);
+
+        OtaCheckResult res = otaCheckForUpdate();
+        st = NetOtaStatus{};
+        st.currentVersion = res.currentVersion;
+        st.latestVersion = res.latestVersion;
+        st.firmwareUrl = res.firmwareUrl;
+        if (!res.ok) {
+            st.state = OtaState::Error;
+            st.message = res.error.empty() ? "Update check failed" : res.error;
+        } else if (res.updateAvailable) {
+            st.state = OtaState::Available;
+            st.message = "Update available: v" + res.latestVersion;
+        } else {
+            st.state = OtaState::UpToDate;
+            st.message = "You are up to date (v" + res.currentVersion + ")";
+        }
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_otaStatus = st;
+        s_otaStatusReady = true;
+        xSemaphoreGive(s_mboxMtx);
+        break;
+    }
+    case NET_OTA_INSTALL: {
+        std::string url, targetVer;
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        url = s_otaPendingUrl;
+        targetVer = s_otaPendingVersion;
+        xSemaphoreGive(s_mboxMtx);
+
+        auto postOta = [&](const NetOtaStatus &st) {
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_otaStatus = st;
+            s_otaStatusReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        };
+
+        NetOtaStatus st;
+        st.currentVersion = YOTO_TOUCH_VERSION;
+        st.latestVersion = targetVer;
+        st.firmwareUrl = url;
+
+        if (!board_wifi_connected()) {
+            st.state = OtaState::Error;
+            st.message = "Wi-Fi is offline";
+            postOta(st);
+            break;
+        }
+
+        if (url.empty()) {
+            st.state = OtaState::Checking;
+            st.message = "Checking for updates...";
+            postOta(st);
+
+            OtaCheckResult res = otaCheckForUpdate();
+            st = NetOtaStatus{};
+            st.currentVersion = res.currentVersion;
+            st.latestVersion = res.latestVersion;
+            st.firmwareUrl = res.firmwareUrl;
+            if (!res.ok) {
+                st.state = OtaState::Error;
+                st.message = res.error.empty() ? "Update check failed" : res.error;
+                postOta(st);
+                break;
+            }
+            if (!res.updateAvailable) {
+                st.state = OtaState::UpToDate;
+                st.message = "You are up to date (v" + res.currentVersion + ")";
+                postOta(st);
+                break;
+            }
+            url = res.firmwareUrl;
+            targetVer = res.latestVersion;
+        }
+
+        s_otaInProgress.store(true);
+        s_wantedPage.store(-1);
+        s_wantedFillIdx.store(-1);
+
+        st = NetOtaStatus{};
+        st.currentVersion = YOTO_TOUCH_VERSION;
+        st.latestVersion = targetVer;
+        st.firmwareUrl = url;
+        st.state = OtaState::Downloading;
+        st.percent = 0;
+        st.message = "Downloading v" + (targetVer.empty() ? std::string("update") : targetVer) + "...";
+        postOta(st);
+
+        std::string err;
+        bool ok = otaPerformUpdate(url, [&](int pct, uint32_t dl, uint32_t tot) {
+            NetOtaStatus pst;
+            pst.currentVersion = YOTO_TOUCH_VERSION;
+            pst.latestVersion = targetVer;
+            pst.firmwareUrl = url;
+            pst.downloadedBytes = dl;
+            pst.totalBytes = tot;
+            pst.percent = pct;
+            if (pct >= 100) {
+                pst.state = OtaState::Verifying;
+                pst.message = "Verifying firmware...";
+            } else {
+                pst.state = OtaState::Downloading;
+                if (pct >= 0) {
+                    pst.message = "Downloading... " + std::to_string(pct) + "%";
+                } else {
+                    pst.message = "Downloading... " + std::to_string(dl / 1024u) + " KB";
+                }
+            }
+            postOta(pst);
+        }, err);
+
+        if (ok) {
+            NetOtaStatus rst;
+            rst.currentVersion = YOTO_TOUCH_VERSION;
+            rst.latestVersion = targetVer;
+            rst.firmwareUrl = url;
+            rst.state = OtaState::Rebooting;
+            rst.percent = 100;
+            rst.message = "Update installed! Rebooting...";
+            postOta(rst);
+            vTaskDelay(pdMS_TO_TICKS(1200));
+            esp_restart();
+            // Host tests return from esp_restart(); clear flag so subsequent ops work.
+            s_otaInProgress.store(false);
+        } else {
+            s_otaInProgress.store(false);
+            NetOtaStatus est;
+            est.currentVersion = YOTO_TOUCH_VERSION;
+            est.latestVersion = targetVer;
+            est.firmwareUrl = url;
+            est.state = OtaState::Error;
+            est.message = err.empty() ? "Update failed" : err;
+            postOta(est);
+        }
+        break;
+    }
     }
 }
 
@@ -564,28 +731,30 @@ static void netTask(void *) {
         }
 
         // 2. Process latest coalesced page cover fetch (preemptible per cover).
-        int page = s_wantedPage.load();
-        if (page >= 0) {
-            fetchPageCovers(page);
-            continue;
-        }
+        if (!s_otaInProgress.load()) {
+            int page = s_wantedPage.load();
+            if (page >= 0) {
+                fetchPageCovers(page);
+                continue;
+            }
 
-        // 3. Process single background SD cache fill item.
-        int fillIdx = s_wantedFillIdx.exchange(-1);
-        if (fillIdx >= 0) {
-            bool saved = fillOneCover(fillIdx);
-            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
-            s_cacheFillIndex = fillIdx;
-            s_cacheFillSaved = saved;
-            s_cacheFillReady = true;
-            xSemaphoreGive(s_mboxMtx);
-            continue;
-        }
+            // 3. Process single background SD cache fill item.
+            int fillIdx = s_wantedFillIdx.exchange(-1);
+            if (fillIdx >= 0) {
+                bool saved = fillOneCover(fillIdx);
+                xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+                s_cacheFillIndex = fillIdx;
+                s_cacheFillSaved = saved;
+                s_cacheFillReady = true;
+                xSemaphoreGive(s_mboxMtx);
+                continue;
+            }
 
-        // 4. Warm one missing cover per tick on Core 0 in visible-page order.
-        if (syncedOnBoot && board_wifi_connected() && sdcache::ready() && !s_bgFillDone.load()) {
-            warmOneVisibleCoverOnCore0();
-            continue;
+            // 4. Warm one missing cover per tick on Core 0 in visible-page order.
+            if (syncedOnBoot && board_wifi_connected() && sdcache::ready() && !s_bgFillDone.load()) {
+                warmOneVisibleCoverOnCore0();
+                continue;
+            }
         }
 
         if (xQueueReceive(s_ctrlQueue, &req, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -649,12 +818,24 @@ void net_fill_cover(int libraryIndex) {
 }
 void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
 
-bool net_fetch_raw_content(const std::string &cardId, std::string &outJson, uint32_t timeoutMs) {
-    outJson.clear();
-    if (!s_ctrlQueue || !s_mboxMtx || cardId.empty() || !board_wifi_connected()) return false;
-    int seq = s_dumpSeq.fetch_add(1) + 1;
-    sendReq(NET_DUMP_CONTENT, seq, cardId.c_str());
+void net_ota_check() {
+    sendReq(NET_OTA_CHECK);
+}
 
+void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion) {
+    if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_otaPendingUrl = firmwareUrl;
+    s_otaPendingVersion = targetVersion;
+    xSemaphoreGive(s_mboxMtx);
+    sendReq(NET_OTA_INSTALL);
+}
+
+bool net_ota_in_progress() {
+    return s_otaInProgress.load();
+}
+
+static bool waitForDump(int seq, std::string &outJson, uint32_t timeoutMs) {
     uint32_t waited = 0;
     while (waited < timeoutMs) {
         xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
@@ -671,6 +852,22 @@ bool net_fetch_raw_content(const std::string &cardId, std::string &outJson, uint
         waited += 25;
     }
     return false;
+}
+
+bool net_fetch_raw_content(const std::string &cardId, std::string &outJson, uint32_t timeoutMs) {
+    outJson.clear();
+    if (!s_ctrlQueue || !s_mboxMtx || cardId.empty() || !board_wifi_connected()) return false;
+    int seq = s_dumpSeq.fetch_add(1) + 1;
+    sendReq(NET_DUMP_CONTENT, seq, cardId.c_str());
+    return waitForDump(seq, outJson, timeoutMs);
+}
+
+bool net_fetch_raw_library(std::string &outJson, uint32_t timeoutMs) {
+    outJson.clear();
+    if (!s_ctrlQueue || !s_mboxMtx || !board_wifi_connected()) return false;
+    int seq = s_dumpSeq.fetch_add(1) + 1;
+    sendReq(NET_DUMP_LIBRARY, seq);
+    return waitForDump(seq, outJson, timeoutMs);
 }
 
 bool net_needs_setup() {
@@ -807,4 +1004,24 @@ bool net_pop_toast(NetToast &outToast) {
     }
     xSemaphoreGive(s_mboxMtx);
     return ready;
+}
+
+bool net_pop_ota_status(NetOtaStatus &outStatus) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_otaStatusReady;
+    if (ready) {
+        outStatus = s_otaStatus;
+        s_otaStatusReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+NetOtaStatus net_get_ota_status() {
+    if (!s_mboxMtx) return NetOtaStatus{};
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    NetOtaStatus copy = s_otaStatus;
+    xSemaphoreGive(s_mboxMtx);
+    return copy;
 }

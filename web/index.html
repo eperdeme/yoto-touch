@@ -64,7 +64,7 @@
       <div class="channel-grid" id="channel-grid" role="radiogroup" aria-label="Firmware channel"></div>
 
       <div class="flash-actions">
-        <esp-web-install-button id="flash-button" manifest="manifest.json?v=43a2c72838476157">
+        <esp-web-install-button id="flash-button" manifest="manifest.json?v=2bfece33169a0dc2">
           <button class="btn btn-primary" id="flash-activate" slot="activate">Install firmware</button>
           <span slot="unsupported">Use desktop Chrome or Edge to flash this board.</span>
           <span slot="not-allowed">This installer requires HTTPS or localhost.</span>
@@ -155,6 +155,10 @@
           <button class="btn btn-small btn-ghost" id="diag-sd-btn" type="button" disabled>Fetch SD Sidecar</button>
           <button class="btn btn-small btn-ghost" id="diag-live-btn" type="button" disabled>Fetch Live /content/</button>
         </div>
+        <div class="diag-controls">
+          <button class="btn btn-small btn-ghost" id="diag-export-btn" type="button" disabled>Export Full Library</button>
+          <label class="diag-check"><input type="checkbox" id="diag-export-content"> Include every card's live /content/ (slow, one API call per card)</label>
+        </div>
         <div class="diag-sysinfo" id="diag-sysinfo" hidden></div>
         <div class="diag-controls">
           <label class="diag-check"><input type="checkbox" id="diag-redact" checked> Redact personal IDs</label>
@@ -211,6 +215,6 @@
     </footer>
   </main>
 
-  <script type="module" src="installer.js?v=7e4439ce6b8a67aa"></script>
+  <script type="module" src="installer.js?v=10ea237d73fc8b47"></script>
 </body>
 </html>

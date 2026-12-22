@@ -15,6 +15,9 @@ firmware/managed_components/
 # Host emulator & generated web installer binaries/screenshots
 tools/emu/.cache/
 tools/emu/build/
+# Real Yoto library exports for local regression tests (personal data)
+tools/emu/fixtures/real/
+dump.json
 web/firmware/
 web/screens/
 web/stable/

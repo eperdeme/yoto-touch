@@ -1265,6 +1265,14 @@ bool yotoFetchRawContentJson(const std::string &cardId, std::string &outJson) {
     return true;
 }
 
+bool yotoFetchRawLibraryJson(std::string &outJson) {
+    outJson.clear();
+    LibraryBody body;
+    if (!fetchLibraryPath("/card/family/library", body)) return false;
+    outJson.assign(body.data(), body.size());
+    return true;
+}
+
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
     out = YotoCardDetail();
 

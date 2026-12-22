@@ -19,6 +19,7 @@
 #include "fixtures.h"
 #include "host_board.h"
 #include "host_http.h"
+#include "host_ota.h"
 #include "host_runtime.h"
 #include "lvgl.h"
 #include "net/net_task.h"
@@ -43,6 +44,7 @@ static bool setupUiWithFixtures() {
 
     host_runtime_reset();
     host_http_reset();
+    host_ota_reset();
     host_sd_set_root(sdDir);
     host_sd_set_mounted(true);
     host_wifi_set_connected(true);
@@ -423,6 +425,91 @@ static bool test_auth_qr_and_wake_touch_swallow() {
     return true;
 }
 
+static bool test_ota_update_modal() {
+    host_ota_reset();
+    host_reset_restart_count();
+
+    host_http_set_handler([](const HttpCall &c) -> HttpResponse {
+        HttpResponse r;
+        if (c.url.find("stable/manifest.json") != std::string::npos) {
+            r.status = 200;
+            r.body = "{\"version\":\"9.9.9\",\"builds\":[{\"chipFamily\":\"ESP32-P4\","
+                     "\"parts\":[{\"path\":\"firmware/yoto_touch.bin?v=cafe1234\",\"offset\":131072}]}]}";
+            return r;
+        }
+        r.status = 404;
+        return r;
+    });
+
+    host_ota_set_flash_handler([](const std::string &, const OtaProgressCb &cb, std::string &) {
+        if (cb) {
+            cb(25, 500000, 2000000);
+            cb(75, 1500000, 2000000);
+            cb(100, 2000000, 2000000);
+        }
+        return true;
+    });
+
+    // Open Dev modal (5 taps on top-right status zone)
+    for (int i = 0; i < 5; i++) {
+        host_touch_tap(976, 30);
+    }
+    host_step_ms(100);
+
+    // Tap "Check for Updates" button (dev modal 860x520 at (82,40), pad 24 -> x=106..386, y=300..344)
+    host_touch_tap(246, 322);
+
+    NetOtaStatus st;
+    for (int i = 0; i < 40; i++) {
+        pumpWithNet(40);
+        st = net_get_ota_status();
+        if (st.state == OtaState::Available) break;
+    }
+    TEST_ASSERT_EQ((int)st.state, (int)OtaState::Available);
+    TEST_ASSERT_STR_EQ(st.latestVersion, "9.9.9");
+    host_step_ms(100);
+
+    // Tap "Install Update" button (otaModal 640x340 at (192,130), pad 28 -> bottom-right 220x48 at (584..804, 394..442))
+    host_touch_tap(694, 418);
+    // Immediate second tap before netTask pumps must be ignored (button hidden/state guarded on Core 1).
+    host_touch_tap(694, 418);
+
+    for (int i = 0; i < 80; i++) {
+        pumpWithNet(40);
+        if (host_restart_count() > 0) break;
+    }
+    TEST_ASSERT_EQ(host_restart_count(), 1);
+    auto calls = host_ota_flash_calls();
+    TEST_ASSERT_EQ(calls.size(), 1u);
+    TEST_ASSERT_STR_EQ(calls[0],
+                       YOTO_WEB_INSTALLER_URL "stable/firmware/yoto_touch.bin?v=cafe1234");
+
+    // Verify error path does not reboot and leaves modal closable
+    host_reset_restart_count();
+    host_ota_set_flash_handler([](const std::string &, const OtaProgressCb &, std::string &outErr) {
+        outErr = "Simulated flash error";
+        return false;
+    });
+
+    net_ota_install(YOTO_WEB_INSTALLER_URL "stable/firmware/yoto_touch.bin?v=cafe1234", "9.9.9");
+    for (int i = 0; i < 40; i++) {
+        pumpWithNet(40);
+        st = net_get_ota_status();
+        if (st.state == OtaState::Error) break;
+    }
+    TEST_ASSERT_EQ((int)st.state, (int)OtaState::Error);
+    TEST_ASSERT_EQ(host_restart_count(), 0);
+    host_step_ms(80);
+
+    // Close button (bottom-left 140x48 at (220..360, 394..442))
+    host_touch_tap(290, 418);
+    host_step_ms(80);
+
+    fixtures::installDefaultHttpMocks();
+    host_ota_reset();
+    return true;
+}
+
 int main() {
     if (!setupUiWithFixtures()) {
         fprintf(stderr, "Failed to setup UI test environment\n");
@@ -433,6 +520,7 @@ int main() {
     RUN_TEST(test_detail_view_play_and_now_playing);
     RUN_TEST(test_player_browse_and_dev_modals);
     RUN_TEST(test_auth_qr_and_wake_touch_swallow);
+    RUN_TEST(test_ota_update_modal);
 
     printf("test_ui: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

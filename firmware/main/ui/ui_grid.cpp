@@ -538,15 +538,9 @@ static void refreshBrowseLeftHighlight() {
                                   : p.bgCard),
             0);
         lv_obj_t *nl = lv_obj_get_child(row, 1);
-        lv_obj_t *sl = lv_obj_get_child(row, 2);
         if (nl) {
             lv_obj_set_style_text_color(
                 nl, sel ? lv_color_white() : lv_color_hex(p.textPrimary), 0);
-        }
-        if (sl) {
-            lv_obj_set_style_text_color(
-                sl, sel ? lv_color_white() : lv_color_hex(p.textMuted), 0);
-            lv_obj_set_style_text_opa(sl, sel ? LV_OPA_80 : LV_OPA_COVER, 0);
         }
     }
 }
@@ -577,22 +571,33 @@ static void refreshBrowseView() {
         bindCoverScaled(thumb, thumbId, 44);
         s_browseLeftImgs.push_back(thumb);
 
+        // Name gets the full text column: wraps to at most 2 lines, then "...".
+        // max_height clamps the auto-sized label so LONG_DOT actually truncates,
+        // and LEFT_MID keeps 1-line names vertically centred.
         lv_obj_t *nl = lv_label_create(b);
         lv_label_set_text(nl, title.c_str());
         lv_label_set_long_mode(nl, LV_LABEL_LONG_DOT);
         lv_obj_set_width(nl, 198);
+        lv_obj_set_style_max_height(nl, 2 * lv_font_get_line_height(&lv_font_montserrat_14), 0);
         lv_obj_set_style_text_font(nl, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(nl, lv_color_hex(p.textPrimary), 0);
-        lv_obj_align(nl, LV_ALIGN_TOP_LEFT, 54, 4);
+        lv_obj_align(nl, LV_ALIGN_LEFT_MID, 54, 0);
         lv_obj_set_clickable(nl, false);
 
-        lv_obj_t *sl = lv_label_create(b);
-        lv_label_set_text_fmt(sl, "%d %s", count, count == 1 ? "book" : "books");
-        lv_obj_set_width(sl, 198);
-        lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, 0);
-        lv_obj_set_style_text_color(sl, lv_color_hex(p.textMuted), 0);
-        lv_obj_align(sl, LV_ALIGN_BOTTOM_LEFT, 54, -4);
-        lv_obj_set_clickable(sl, false);
+        // Book count as a compact pill on the thumbnail corner (frees the text column).
+        lv_obj_t *badge = lv_label_create(b);
+        lv_label_set_text_fmt(badge, "%d", count);
+        lv_obj_set_style_bg_color(badge, lv_color_hex(theme::kAccentGreen), 0);
+        lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_color(badge, lv_color_white(), 0);
+        lv_obj_set_style_text_font(badge, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_pad_hor(badge, 5, 0);
+        lv_obj_set_style_pad_ver(badge, 1, 0);
+        lv_obj_set_style_radius(badge, 7, 0);
+        lv_obj_set_style_min_width(badge, 18, 0);
+        lv_obj_set_style_text_align(badge, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align_to(badge, thumb, LV_ALIGN_BOTTOM_RIGHT, 6, 4);
+        lv_obj_set_clickable(badge, false);
 
         lv_obj_add_event_cb(b, [](lv_event_t *e) {
             s_browseSelectedIdx = (int)(intptr_t)lv_obj_get_user_data((lv_obj_t *)lv_event_get_target(e));
@@ -1454,6 +1459,7 @@ void ui_grid_create(lv_obj_t *scr) {
         lv_obj_t *title = lv_label_create(card);
         lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
         lv_obj_set_width(title, 184);
+        lv_obj_set_height(title, lv_font_get_line_height(&lv_font_montserrat_14));  // 1 line, then "..."
         lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_color(title, lv_color_white(), 0);
@@ -1463,6 +1469,7 @@ void ui_grid_create(lv_obj_t *scr) {
         lv_obj_t *sub = lv_label_create(card);
         lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
         lv_obj_set_width(sub, 184);
+        lv_obj_set_height(sub, lv_font_get_line_height(&lv_font_montserrat_12));
         lv_obj_set_style_text_align(sub, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_text_font(sub, &lv_font_montserrat_12, 0);
         lv_obj_set_style_text_color(sub, lv_color_hex(theme::kTextMuted), 0);
@@ -1766,6 +1773,7 @@ void ui_grid_create(lv_obj_t *scr) {
     lv_label_set_text(s_browseRightTitle, "");
     lv_label_set_long_mode(s_browseRightTitle, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s_browseRightTitle, 344);
+    lv_obj_set_height(s_browseRightTitle, lv_font_get_line_height(&lv_font_montserrat_20));
     lv_obj_set_style_text_font(s_browseRightTitle, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(s_browseRightTitle, lv_color_hex(theme::kTextPrimary), 0);
     lv_obj_align(s_browseRightTitle, LV_ALIGN_LEFT_MID, 0, 0);

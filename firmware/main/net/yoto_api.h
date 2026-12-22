@@ -101,6 +101,8 @@ struct YotoCardDetail {
 };
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out);
 bool yotoFetchRawContentJson(const std::string &cardId, std::string &outJson);
+// Raw GET /card/family/library body (diagnostics export; call from netTask only).
+bool yotoFetchRawLibraryJson(std::string &outJson);
 
 // ---------- Player control ----------
 bool yotoPlayCard(const std::string &cardId, const std::string &chapterKey = "");
