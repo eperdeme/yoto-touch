@@ -81,6 +81,8 @@ static lv_obj_t *s_homeSeriesFrontImg[kHomeSlots] = {};
 static lv_obj_t *s_homeSeriesTitle[kHomeSlots] = {};
 static lv_obj_t *s_homeSeriesSub[kHomeSlots] = {};
 static std::string s_homeSeriesNames[kHomeSlots];
+static std::string s_homeSeriesFrontIds[kHomeSlots];
+static std::string s_homeSeriesBackIds[kHomeSlots];
 static bool        s_homeRow2IsCards = false;
 
 // Library filter chips & 5x2 frameless grid
@@ -123,6 +125,7 @@ static lv_obj_t *s_browseRightGrid = nullptr;
 static int       s_browseSelectedIdx = 0;
 static std::vector<SeriesDetail> s_browseSeries;
 static std::vector<AuthorInfo>   s_browseAuthors;
+static std::vector<std::string>  s_browseLeftCardIds;
 static std::vector<std::string>  s_browseGridCardIds;
 static std::vector<lv_obj_t *>   s_browseLeftImgs;
 static std::vector<lv_obj_t *>   s_browseRightImgs;
@@ -311,13 +314,64 @@ static void bindCoverScaled(lv_obj_t *img, const std::string &cardId, int target
     if (!img) return;
     const lv_image_dsc_t *dsc = cover_cache_get_dsc(cardId);
     if (dsc) {
+        lv_obj_set_style_bg_color(img, lv_color_hex(theme::current().bgElevated), 0);
+        lv_obj_set_style_bg_opa(img, LV_OPA_COVER, 0);
         lv_image_set_src(img, dsc);
-        lv_image_set_scale(img, (targetPx * 256) / THUMB_SIZE);
+        lv_image_set_scale(img, (targetPx * 256 + THUMB_SIZE - 1) / THUMB_SIZE);
         lv_obj_invalidate(img);
     } else {
         lv_image_set_src(img, nullptr);
         applyPlaceholderTile(img, cardId.c_str());
     }
+}
+
+static void rebindCoverIfMissing(lv_obj_t *img, const std::string &cardId, int targetPx) {
+    if (!img || cardId.empty() || lv_image_get_src(img) != nullptr) return;
+    const lv_image_dsc_t *dsc = cover_cache_get_dsc(cardId);
+    if (!dsc) return;
+    lv_image_cache_drop(dsc);
+    bindCoverScaled(img, cardId, targetPx);
+}
+
+static void requestHomeCovers() {
+    std::vector<std::string> wanted;
+    wanted.reserve(kHomeSlots * 3 + 1);
+    for (int i = 0; i < kHomeSlots; i++) {
+        if (!s_homeRecentIds[i].empty())      wanted.push_back(s_homeRecentIds[i]);
+        if (!s_homeSeriesFrontIds[i].empty()) wanted.push_back(s_homeSeriesFrontIds[i]);
+        if (!s_homeSeriesBackIds[i].empty())  wanted.push_back(s_homeSeriesBackIds[i]);
+    }
+    if (!g_app.nowPlayingId.empty()) {
+        wanted.push_back(g_app.nowPlayingId);
+    }
+    net_fetch_covers(wanted);
+}
+
+static void requestBrowseCovers() {
+    std::vector<std::string> wanted;
+    wanted.reserve(s_browseGridCardIds.size() + s_browseLeftCardIds.size() + 1);
+    for (const std::string &id : s_browseGridCardIds) {
+        if (!id.empty()) wanted.push_back(id);
+    }
+    int n = (int)s_browseLeftCardIds.size();
+    if (n > 0) {
+        int center = std::max(0, std::min(s_browseSelectedIdx, n - 1));
+        if (!s_browseLeftCardIds[center].empty()) {
+            wanted.push_back(s_browseLeftCardIds[center]);
+        }
+        for (int d = 1; center - d >= 0 || center + d < n; d++) {
+            if (center - d >= 0 && !s_browseLeftCardIds[center - d].empty()) {
+                wanted.push_back(s_browseLeftCardIds[center - d]);
+            }
+            if (center + d < n && !s_browseLeftCardIds[center + d].empty()) {
+                wanted.push_back(s_browseLeftCardIds[center + d]);
+            }
+        }
+    }
+    if (!g_app.nowPlayingId.empty()) {
+        wanted.push_back(g_app.nowPlayingId);
+    }
+    net_fetch_covers(wanted);
 }
 
 static void refreshHomeView() {
@@ -384,18 +438,25 @@ static void refreshHomeView() {
                 lv_label_set_text_fmt(s_homeSeriesSub[i], "%d %s",
                                       sd.count, sd.count == 1 ? "book" : "books");
                 if (!sd.cards.empty()) {
+                    s_homeSeriesFrontIds[i] = sd.cards[0].id;
                     bindCoverScaled(s_homeSeriesFrontImg[i], sd.cards[0].id, 104);
+                } else {
+                    s_homeSeriesFrontIds[i].clear();
                 }
                 if (sd.cards.size() > 1) {
+                    s_homeSeriesBackIds[i] = sd.cards[1].id;
                     bindCoverScaled(s_homeSeriesBackImg[i], sd.cards[1].id, 92);
                     lv_obj_set_hidden(s_homeSeriesBackImg[i], false);
                 } else {
+                    s_homeSeriesBackIds[i].clear();
                     if (s_homeSeriesBackImg[i]) lv_image_set_src(s_homeSeriesBackImg[i], nullptr);
                     lv_obj_set_hidden(s_homeSeriesBackImg[i], true);
                 }
                 lv_obj_set_hidden(s_homeSeriesWrap[i], false);
             } else {
                 s_homeSeriesNames[i].clear();
+                s_homeSeriesFrontIds[i].clear();
+                s_homeSeriesBackIds[i].clear();
                 if (s_homeSeriesFrontImg[i]) lv_image_set_src(s_homeSeriesFrontImg[i], nullptr);
                 if (s_homeSeriesBackImg[i])  lv_image_set_src(s_homeSeriesBackImg[i], nullptr);
                 lv_obj_set_hidden(s_homeSeriesWrap[i], true);
@@ -411,6 +472,8 @@ static void refreshHomeView() {
             if (idx < (int)g_app.libraryCards.size()) {
                 const CardMeta &c = g_app.libraryCards[idx];
                 s_homeSeriesNames[i] = c.id;
+                s_homeSeriesFrontIds[i] = c.id;
+                s_homeSeriesBackIds[i].clear();
                 lv_label_set_text(s_homeSeriesTitle[i], c.title.c_str());
                 lv_label_set_text(s_homeSeriesSub[i], c.author.empty() ? "Yoto Card" : c.author.c_str());
                 bindCoverScaled(s_homeSeriesFrontImg[i], c.id, 104);
@@ -419,12 +482,19 @@ static void refreshHomeView() {
                 lv_obj_set_hidden(s_homeSeriesWrap[i], false);
             } else {
                 s_homeSeriesNames[i].clear();
+                s_homeSeriesFrontIds[i].clear();
+                s_homeSeriesBackIds[i].clear();
+                if (s_homeSeriesFrontImg[i]) lv_image_set_src(s_homeSeriesFrontImg[i], nullptr);
+                if (s_homeSeriesBackImg[i])  lv_image_set_src(s_homeSeriesBackImg[i], nullptr);
                 lv_obj_set_hidden(s_homeSeriesWrap[i], true);
             }
         }
     }
 
     updateTileActiveBorders();
+    if (s_activeTab == kTabHome) {
+        requestHomeCovers();
+    }
 }
 
 // ---------- Inline Series & Authors Split View ----------
@@ -432,8 +502,8 @@ static void refreshHomeView() {
 static void populateBrowseRightPane() {
     if (!s_browseRightGrid) return;
     s_browseRightImgs.clear();
-    lv_obj_clean(s_browseRightGrid);
     s_browseGridCardIds.clear();
+    lv_obj_clean(s_browseRightGrid);
 
     bool authorsMode = (s_activeTab == kTabAuthors);
     std::vector<const CardMeta *> cards;
@@ -458,7 +528,12 @@ static void populateBrowseRightPane() {
     if (s_browseRightFilterBtn) {
         lv_obj_set_hidden(s_browseRightFilterBtn, cards.empty());
     }
-    if (cards.empty()) return;
+    if (cards.empty()) {
+        if (s_activeTab == kTabSeries || s_activeTab == kTabAuthors) {
+            requestBrowseCovers();
+        }
+        return;
+    }
 
     s_browseGridCardIds.reserve(cards.size());
     s_browseRightImgs.reserve(cards.size());
@@ -522,6 +597,10 @@ static void populateBrowseRightPane() {
             }
         }, LV_EVENT_LONG_PRESSED, nullptr);
     }
+
+    if (s_activeTab == kTabSeries || s_activeTab == kTabAuthors) {
+        requestBrowseCovers();
+    }
 }
 
 static void refreshBrowseLeftHighlight() {
@@ -549,6 +628,7 @@ static void refreshBrowseView() {
     if (!s_browseLeftList) return;
     const auto &p = theme::current();
     s_browseLeftImgs.clear();
+    s_browseLeftCardIds.clear();
     lv_obj_clean(s_browseLeftList);
 
     bool authorsMode = (s_activeTab == kTabAuthors);
@@ -569,6 +649,7 @@ static void refreshBrowseView() {
         lv_obj_align(thumb, LV_ALIGN_LEFT_MID, 0, 0);
         lv_obj_set_clickable(thumb, false);
         bindCoverScaled(thumb, thumbId, 44);
+        s_browseLeftCardIds.push_back(thumbId);
         s_browseLeftImgs.push_back(thumb);
 
         // Name gets the full text column: wraps to at most 2 lines, then "...".
@@ -689,6 +770,7 @@ void ui_grid_show_tab(int tab) {
         s_browseSelectedIdx = 0;
         refreshBrowseView();
     } else if (s_activeTab == kTabLibrary) {
+        net_fetch_covers({});
         ui_grid_render();
     }
 }
@@ -1036,6 +1118,60 @@ void ui_grid_set_status(const char *text) {
     if (s_statusLbl) lv_label_set_text(s_statusLbl, text ? text : "");
 }
 
+void ui_grid_on_covers_ready(bool batchDone) {
+    for (int i = 0; i < kHomeSlots; i++) {
+        rebindCoverIfMissing(s_homeRecentImg[i], s_homeRecentIds[i], THUMB_SIZE);
+        rebindCoverIfMissing(s_homeSeriesFrontImg[i], s_homeSeriesFrontIds[i], 104);
+        rebindCoverIfMissing(s_homeSeriesBackImg[i], s_homeSeriesBackIds[i], 92);
+    }
+
+    size_t leftCount = std::min(s_browseLeftImgs.size(), s_browseLeftCardIds.size());
+    for (size_t i = 0; i < leftCount; i++) {
+        rebindCoverIfMissing(s_browseLeftImgs[i], s_browseLeftCardIds[i], 44);
+    }
+
+    size_t rightCount = std::min(s_browseRightImgs.size(), s_browseGridCardIds.size());
+    for (size_t i = 0; i < rightCount; i++) {
+        rebindCoverIfMissing(s_browseRightImgs[i], s_browseGridCardIds[i], 144);
+    }
+
+    for (int i = 0; i < PAGE_SIZE; i++) {
+        if (!s_slotImg[i] || s_slotId[i].empty() || lv_image_get_src(s_slotImg[i]) != nullptr) {
+            continue;
+        }
+        const lv_image_dsc_t *dsc = cover_cache_get_dsc(s_slotId[i]);
+        if (dsc) {
+            lv_image_cache_drop(dsc);
+            lv_image_set_src(s_slotImg[i], dsc);
+            lv_obj_invalidate(s_slotImg[i]);
+        }
+    }
+
+    ui_grid_update_now_playing();
+    ui_modals_on_covers_ready();
+
+    if (cover_cache_count() > COVER_CACHE_MAX_RESIDENT) {
+        for (int i = 0; i < kHomeSlots; i++) {
+            if (!s_homeRecentIds[i].empty())      cover_cache_get_dsc(s_homeRecentIds[i]);
+            if (!s_homeSeriesFrontIds[i].empty()) cover_cache_get_dsc(s_homeSeriesFrontIds[i]);
+            if (!s_homeSeriesBackIds[i].empty())  cover_cache_get_dsc(s_homeSeriesBackIds[i]);
+        }
+        for (const std::string &id : s_browseGridCardIds) {
+            if (!id.empty()) cover_cache_get_dsc(id);
+        }
+        for (const std::string &id : s_browseLeftCardIds) {
+            if (!id.empty()) cover_cache_get_dsc(id);
+        }
+        int keepStart = std::max(0, (g_app.currentPage - 1) * PAGE_SIZE);
+        int keepEnd   = std::min((int)g_app.visibleCardIdx.size(), (g_app.currentPage + 2) * PAGE_SIZE);
+        cover_cache_evict(keepStart, keepEnd, ui_grid_detach_cover_dsc);
+    }
+
+    if (batchDone && !ui_grid_is_loading()) {
+        ui_grid_set_status("Ready");
+    }
+}
+
 void ui_grid_on_page_covers_ready(int page) {
     s_loading = false;
     if (page == g_app.currentPage) {
@@ -1055,11 +1191,7 @@ void ui_grid_on_page_covers_ready(int page) {
         ui_grid_set_status("Ready");
         ui_grid_update_now_playing();
     }
-    if (s_activeTab == kTabHome) {
-        refreshHomeView();
-    } else if (s_activeTab == kTabSeries || s_activeTab == kTabAuthors) {
-        refreshBrowseView();
-    }
+    ui_grid_on_covers_ready(false);
     if (s_pendingPage >= 0) {
         int next = s_pendingPage;
         s_pendingPage = -1;

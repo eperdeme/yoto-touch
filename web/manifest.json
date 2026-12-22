@@ -1,13 +1,13 @@
 {
   "name": "yoto-touch",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "new_install_prompt_erase": true,
   "builds": [
     {
       "chipFamily": "ESP32-P4",
       "parts": [
         {
-          "path": "firmware/bootloader.bin?v=9909d455f292936a",
+          "path": "firmware/bootloader.bin?v=89a7d7a1576f44bd",
           "offset": 8192
         },
         {
@@ -19,7 +19,7 @@
           "offset": 61440
         },
         {
-          "path": "firmware/yoto_touch.bin?v=239f1f01575faf71",
+          "path": "firmware/yoto_touch.bin?v=2fb8671da98fc27c",
           "offset": 131072
         }
       ]

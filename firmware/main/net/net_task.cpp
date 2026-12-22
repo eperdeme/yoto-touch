@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <unordered_set>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -59,8 +60,14 @@ static SemaphoreHandle_t s_mboxMtx = nullptr;
 // Coalescing single-slot background targets (never block or overflow s_ctrlQueue)
 static std::atomic<int> s_wantedPage{-1};
 static std::atomic<int> s_wantedFillIdx{-1};
+static std::atomic<uint32_t> s_wantedCoversGen{0};
+static uint32_t s_handledCoversGen = 0;
 
 // Mailboxes protected by s_mboxMtx
+static std::vector<std::string> s_wantedCoverIds;
+static bool s_coversReady = false;
+static bool s_coversDone = false;
+
 static bool s_statusDirty = false;
 static std::string s_statusText;
 
@@ -244,6 +251,99 @@ static void syncDevicesAndState() {
     }
 }
 
+static bool loadOrDownloadThumb(const std::string &id, const std::string &url) {
+    if (id.empty() || cover_cache_has(id) || cover_cache_is_no_cover(id)) {
+        return false;
+    }
+
+    uint8_t *rgb = nullptr;
+    if (sdcache::hasCover(id)) {
+        rgb = psram_alloc_aligned64(THUMB_BYTES);
+        if (rgb) {
+            if (sdcache::loadCover(id, rgb, THUMB_BYTES)) {
+                psram_sync_c2m(rgb, THUMB_BYTES);
+            } else {
+                heap_caps_free(rgb);
+                rgb = nullptr;
+            }
+        }
+    }
+
+    bool netAttempted = false;
+    if (!rgb && !url.empty() && board_wifi_connected()) {
+        netAttempted = true;
+        if (yotoDownloadCover(url, &rgb, THUMB_SIZE)) {
+            sdcache::saveCover(id, rgb, THUMB_BYTES);
+        }
+    }
+
+    if (rgb) {
+        cover_cache_insert(id, rgb);  // takes ownership
+        return true;
+    }
+    if (url.empty() || netAttempted) {
+        cover_cache_mark_no_cover(id);
+    }
+    return false;
+}
+
+static void fetchRequestedCovers() {
+    struct Job {
+        std::string id;
+        std::string url;
+    };
+
+    uint32_t gen = s_wantedCoversGen.load();
+    std::vector<std::string> ids;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    ids = s_wantedCoverIds;
+    xSemaphoreGive(s_mboxMtx);
+
+    if (ids.empty()) {
+        if (s_wantedCoversGen.load() == gen) {
+            s_handledCoversGen = gen;
+        }
+        return;
+    }
+
+    std::vector<Job> jobs;
+    jobs.reserve(ids.size());
+    app_state_lock();
+    for (const std::string &id : ids) {
+        const CardMeta *c = app_state_find_card(id);
+        if (c) {
+            jobs.push_back({c->id, c->coverUrl});
+        }
+    }
+    app_state_unlock();
+
+    for (const Job &job : jobs) {
+        if (uxQueueMessagesWaiting(s_ctrlQueue) > 0 ||
+            s_wantedCoversGen.load() != gen ||
+            s_otaInProgress.load()) {
+            return;
+        }
+
+        if (loadOrDownloadThumb(job.id, job.url)) {
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_coversReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        }
+        vTaskDelay(1);
+    }
+
+    if (s_wantedCoversGen.load() == gen) {
+        s_handledCoversGen = gen;
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        if (s_wantedCoversGen.load() == gen) {
+            s_wantedCoverIds.clear();
+            s_coversReady = true;
+            s_coversDone = true;
+        }
+        xSemaphoreGive(s_mboxMtx);
+    }
+}
+
 static void fetchPageCovers(int page) {
     struct Job {
         std::string id;
@@ -269,37 +369,7 @@ static void fetchPageCovers(int page) {
             break;
         }
 
-        const std::string &id = jobs[i].id;
-        if (id.empty() || cover_cache_has(id) || cover_cache_is_no_cover(id)) {
-            continue;
-        }
-
-        uint8_t *rgb = nullptr;
-        if (sdcache::hasCover(id)) {
-            rgb = psram_alloc_aligned64(THUMB_BYTES);
-            if (rgb) {
-                if (sdcache::loadCover(id, rgb, THUMB_BYTES)) {
-                    psram_sync_c2m(rgb, THUMB_BYTES);
-                } else {
-                    heap_caps_free(rgb);
-                    rgb = nullptr;
-                }
-            }
-        }
-
-        bool netAttempted = false;
-        if (!rgb && !jobs[i].url.empty() && board_wifi_connected()) {
-            netAttempted = true;
-            if (yotoDownloadCover(jobs[i].url, &rgb, THUMB_SIZE)) {
-                sdcache::saveCover(id, rgb, THUMB_BYTES);
-            }
-        }
-
-        if (rgb) {
-            cover_cache_insert(id, rgb);  // takes ownership
-        } else if (jobs[i].url.empty() || netAttempted) {
-            cover_cache_mark_no_cover(id);
-        }
+        loadOrDownloadThumb(jobs[i].id, jobs[i].url);
         vTaskDelay(1);
     }
 
@@ -342,36 +412,45 @@ static void warmOneVisibleCoverOnCore0() {
     static uint32_t lastGen = 0;
     static int pos = 0;
     static int checked = 0;
+    static int libPos = 0;
 
     uint32_t gen = s_bgFillGeneration.load();
     if (gen != lastGen) {
         lastGen = gen;
         pos = 0;
         checked = 0;
+        libPos = 0;
     }
 
     int targetLibIdx = -1;
     std::string cardId;
     std::string coverUrl;
     int visCount = 0;
+    int libCount = 0;
 
     app_state_lock();
     visCount = (int)g_app.visibleCardIdx.size();
+    libCount = (int)g_app.libraryCards.size();
     if (visCount > 0 && checked < visCount) {
         int startVis = (g_app.currentPage * PAGE_SIZE) % visCount;
         int offset = (startVis + pos) % visCount;
         int idx = g_app.visibleCardIdx[offset];
-        if (idx >= 0 && idx < (int)g_app.libraryCards.size()) {
+        if (idx >= 0 && idx < libCount) {
             targetLibIdx = idx;
             cardId = g_app.libraryCards[idx].id;
             coverUrl = g_app.libraryCards[idx].coverUrl;
         }
         pos = (pos + 1) % visCount;
         checked++;
+    } else if (libPos < libCount) {
+        targetLibIdx = libPos;
+        cardId = g_app.libraryCards[libPos].id;
+        coverUrl = g_app.libraryCards[libPos].coverUrl;
+        libPos++;
     }
     app_state_unlock();
 
-    if (visCount <= 0) {
+    if (libCount <= 0) {
         s_bgFillDone.store(true);
         return;
     }
@@ -386,7 +465,7 @@ static void warmOneVisibleCoverOnCore0() {
         }
     }
 
-    if (checked >= visCount) {
+    if (checked >= visCount && libPos >= libCount) {
         s_bgFillDone.store(true);
     } else {
         vTaskDelay(1);
@@ -614,6 +693,11 @@ static void handleCommand(const NetRequest &req) {
         s_otaInProgress.store(true);
         s_wantedPage.store(-1);
         s_wantedFillIdx.store(-1);
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        s_wantedCoverIds.clear();
+        s_coversDone = false;
+        xSemaphoreGive(s_mboxMtx);
+        s_wantedCoversGen.fetch_add(1);
 
         st = NetOtaStatus{};
         st.currentVersion = YOTO_TOUCH_VERSION;
@@ -730,8 +814,13 @@ static void netTask(void *) {
             continue;
         }
 
-        // 2. Process latest coalesced page cover fetch (preemptible per cover).
+        // 2. Process latest coalesced card-ID cover fetch (Series/Authors/Home) first.
         if (!s_otaInProgress.load()) {
+            if (s_wantedCoversGen.load() != s_handledCoversGen) {
+                fetchRequestedCovers();
+                continue;
+            }
+
             int page = s_wantedPage.load();
             if (page >= 0) {
                 fetchPageCovers(page);
@@ -809,6 +898,32 @@ void net_fetch_page(int page) {
         s_bgFillDone.store(false);
     }
     wakeWorker();
+}
+void net_fetch_covers(const std::vector<std::string> &cardIds) {
+    if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
+    std::vector<std::string> filtered;
+    filtered.reserve(cardIds.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(cardIds.size() * 2 + 1);
+    for (const std::string &id : cardIds) {
+        if (id.empty() || !seen.insert(id).second) continue;
+        if (cover_cache_has(id) || cover_cache_is_no_cover(id)) continue;
+        filtered.push_back(id);
+    }
+
+    bool empty = filtered.empty();
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    if (empty && s_wantedCoverIds.empty()) {
+        xSemaphoreGive(s_mboxMtx);
+        return;
+    }
+    s_wantedCoverIds = std::move(filtered);
+    s_coversDone = false;
+    xSemaphoreGive(s_mboxMtx);
+    s_wantedCoversGen.fetch_add(1);
+    if (!empty) {
+        wakeWorker();
+    }
 }
 void net_fetch_detail(const std::string &cardId)       { sendReq(NET_FETCH_DETAIL, 0, cardId.c_str()); }
 void net_fetch_detail_cover(const std::string &cardId) { sendReq(NET_FETCH_DETAIL_COVER, 0, cardId.c_str()); }
@@ -919,6 +1034,19 @@ bool net_pop_page_ready(int &outPage) {
     if (ready) {
         outPage = s_pageNum;
         s_pageReady = false;
+    }
+    xSemaphoreGive(s_mboxMtx);
+    return ready;
+}
+
+bool net_pop_covers_ready(bool &outDone) {
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    bool ready = s_coversReady;
+    if (ready) {
+        outDone = s_coversDone;
+        s_coversReady = false;
+        s_coversDone = false;
     }
     xSemaphoreGive(s_mboxMtx);
     return ready;

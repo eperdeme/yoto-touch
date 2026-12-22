@@ -470,6 +470,12 @@ static void uiPollTimerCb(lv_timer_t *) {
         ui_grid_on_page_covers_ready(readyPage);
     }
 
+    // 4b. On-demand Series/Authors/Home/Now-Playing cover batch update
+    bool coversDone = false;
+    if (net_pop_covers_ready(coversDone)) {
+        ui_grid_on_covers_ready(coversDone);
+    }
+
     // 5. Card detail metadata / 320px cover
     std::string detailId;
     YotoCardDetail detail;
@@ -528,8 +534,11 @@ static void uiPollTimerCb(lv_timer_t *) {
     int fillIdx = -1;
     bool fillSaved = false;
     if (net_pop_cache_fill(fillIdx, fillSaved)) {
-        if (fillSaved && !ui_grid_is_loading()) {
-            ui_grid_set_status("Caching covers...");
+        if (fillSaved) {
+            ui_grid_on_covers_ready(false);
+            if (!ui_grid_is_loading()) {
+                ui_grid_set_status("Caching covers...");
+            }
         }
     }
 
@@ -547,6 +556,10 @@ static void uiPollTimerCb(lv_timer_t *) {
         int p = nextPrefetchPage();
         if (p >= 0) {
             net_fetch_page(p);
+        } else if (!g_app.nowPlayingId.empty() &&
+                   !cover_cache_has(g_app.nowPlayingId) &&
+                   !cover_cache_is_no_cover(g_app.nowPlayingId)) {
+            net_fetch_covers({g_app.nowPlayingId});
         }
     }
 

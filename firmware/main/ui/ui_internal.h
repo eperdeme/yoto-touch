@@ -22,6 +22,7 @@ void ui_grid_update_now_playing();
 void ui_grid_set_status(const char *text);
 void ui_grid_detach_cover_dsc(const lv_image_dsc_t *dsc);
 void ui_grid_on_page_covers_ready(int page);
+void ui_grid_on_covers_ready(bool batchDone = true);
 bool ui_grid_is_loading();
 bool ui_grid_has_pending_page();
 
@@ -53,4 +54,5 @@ void ui_modals_open_settings();
 void ui_modals_open_dev();
 void ui_modals_open_ota();
 void ui_modals_on_ota_status(const NetOtaStatus &st);
+void ui_modals_on_covers_ready();
 void ui_modals_detach_cover_dsc(const lv_image_dsc_t *dsc);

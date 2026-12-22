@@ -73,6 +73,15 @@ void ui_modals_detach_cover_dsc(const lv_image_dsc_t *dsc) {
     }
 }
 
+static void updateNpCardDetails();
+
+void ui_modals_on_covers_ready() {
+    if (s_npModal && !g_app.nowPlayingId.empty() && s_npCoverImg &&
+        lv_image_get_src(s_npCoverImg) == nullptr && cover_cache_has(g_app.nowPlayingId)) {
+        updateNpCardDetails();
+    }
+}
+
 static void updateNpCardDetails() {
     if (!s_npModal) return;
     const auto &p = theme::current();

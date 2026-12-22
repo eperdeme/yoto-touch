@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <unistd.h>
 #include <vector>
 
@@ -36,9 +37,12 @@ static void pumpWithNet(uint32_t ms = 250) {
     }
 }
 
+static std::string s_sdDir;
+
 static bool setupUiWithFixtures() {
     char sdDir[96];
     snprintf(sdDir, sizeof(sdDir), "/tmp/yoto_test_ui_%d", (int)getpid());
+    s_sdDir = sdDir;
     std::string cmd = std::string("rm -rf ") + sdDir + " && mkdir -p " + sdDir;
     if (system(cmd.c_str()) != 0) return false;
 
@@ -510,6 +514,136 @@ static bool test_ota_update_modal() {
     return true;
 }
 
+static bool test_series_authors_home_cover_loading() {
+    // Filter Library to "recent" so most series/author books are outside visibleCardIdx.
+    lvgl_port_lock(0);
+    g_app.recentCardIds = {"card-01"};
+    g_app.currentSource = "recent";
+    g_app.currentAuthor.clear();
+    g_app.currentSeries.clear();
+    ui_grid_apply_view(0);
+    cover_cache_clear(ui_grid_detach_cover_dsc);
+    lvgl_port_unlock();
+
+    // Remove SD cache for Wizarding World so Series tab must download them from CDN.
+    for (const char *id : {"card-04", "card-05", "card-06"}) {
+        std::string p = s_sdDir + "/yoto/covers160/" + id + ".565";
+        unlink(p.c_str());
+    }
+    TEST_ASSERT(!cover_cache_has("card-04"));
+    TEST_ASSERT(!cover_cache_has("card-05"));
+    TEST_ASSERT(!cover_cache_has("card-06"));
+    TEST_ASSERT(!cover_cache_has("card-12"));
+
+    auto seriesList = app_state_build_series(true);
+    TEST_ASSERT(seriesList.size() >= 4u);
+
+    // 1. Open Series tab -> all left-list thumbnails & first series's books must load.
+    host_touch_tap(48, 242);
+    for (int i = 0; i < 60; i++) {
+        pumpWithNet(40);
+        bool allLoaded = true;
+        for (const auto &s : seriesList) {
+            if (!s.cards.empty() && !cover_cache_has(s.cards[0].id)) { allLoaded = false; break; }
+        }
+        for (const auto &c : seriesList[0].cards) {
+            if (!cover_cache_has(c.id)) { allLoaded = false; break; }
+        }
+        if (allLoaded) break;
+    }
+    for (const auto &s : seriesList) {
+        if (!s.cards.empty()) TEST_ASSERT(cover_cache_has(s.cards[0].id));
+    }
+    for (const auto &c : seriesList[0].cards) {
+        TEST_ASSERT(cover_cache_has(c.id));
+    }
+
+    // 2. Tap 4th series row ("Wizarding World", row 3 -> x=240, y=246) -> all 3 books load from CDN & render.
+    host_touch_tap(240, 246);
+    for (int i = 0; i < 60; i++) {
+        pumpWithNet(40);
+        if (cover_cache_has("card-04") && cover_cache_has("card-05") && cover_cache_has("card-06")) {
+            break;
+        }
+    }
+    host_step_ms(80);
+    TEST_ASSERT(cover_cache_has("card-04"));
+    TEST_ASSERT(cover_cache_has("card-05"));
+    TEST_ASSERT(cover_cache_has("card-06"));
+
+    // Verify rendered pixels in right-pane tile 0 cover rect are decoded art (not solid placeholder).
+    const uint16_t *fb = host_fb_data();
+    std::set<uint16_t> colors;
+    for (int y = 86; y < 210; y += 2) {
+        for (int x = 440; x < 564; x += 2) {
+            colors.insert(fb[y * BOARD_LCD_H_RES + x]);
+        }
+    }
+    TEST_ASSERT(colors.size() > 2u);
+
+    // 3. Open Authors tab -> all author thumbnails & selected author's books must load.
+    auto authorsList = app_state_build_authors();
+    TEST_ASSERT(!authorsList.empty());
+    lvgl_port_lock(0);
+    cover_cache_clear(ui_grid_detach_cover_dsc);
+    lvgl_port_unlock();
+    host_touch_tap(48, 332);
+    for (int i = 0; i < 60; i++) {
+        pumpWithNet(40);
+        bool allLoaded = true;
+        for (const auto &a : authorsList) {
+            auto acards = app_state_cards_by_author(a.name);
+            if (!acards.empty() && !cover_cache_has(acards[0]->id)) { allLoaded = false; break; }
+        }
+        auto selCards = app_state_cards_by_author(authorsList[0].name);
+        for (const CardMeta *c : selCards) {
+            if (!cover_cache_has(c->id)) { allLoaded = false; break; }
+        }
+        if (allLoaded) break;
+    }
+    for (const auto &a : authorsList) {
+        auto acards = app_state_cards_by_author(a.name);
+        if (!acards.empty()) TEST_ASSERT(cover_cache_has(acards[0]->id));
+    }
+    for (const CardMeta *c : app_state_cards_by_author(authorsList[0].name)) {
+        TEST_ASSERT(cover_cache_has(c->id));
+    }
+
+    // 4. Open Home tab with cold RAM cache -> Favourite Series front & back covers must load.
+    lvgl_port_lock(0);
+    cover_cache_clear(ui_grid_detach_cover_dsc);
+    lvgl_port_unlock();
+    host_touch_tap(48, 62);
+    size_t homeSeriesCount = std::min((size_t)4, seriesList.size());
+    for (int i = 0; i < 60; i++) {
+        pumpWithNet(40);
+        bool allLoaded = true;
+        for (size_t s = 0; s < homeSeriesCount; s++) {
+            for (size_t k = 0; k < std::min((size_t)2, seriesList[s].cards.size()); k++) {
+                if (!cover_cache_has(seriesList[s].cards[k].id)) { allLoaded = false; break; }
+            }
+            if (!allLoaded) break;
+        }
+        if (allLoaded) break;
+    }
+    for (size_t s = 0; s < homeSeriesCount; s++) {
+        for (size_t k = 0; k < std::min((size_t)2, seriesList[s].cards.size()); k++) {
+            TEST_ASSERT(cover_cache_has(seriesList[s].cards[k].id));
+        }
+    }
+
+    // Restore default view for subsequent tests.
+    lvgl_port_lock(0);
+    g_app.currentSource.clear();
+    g_app.currentAuthor.clear();
+    g_app.currentSeries.clear();
+    ui_grid_apply_view(0);
+    ui_grid_show_tab(1);
+    lvgl_port_unlock();
+    pumpWithNet(100);
+    return true;
+}
+
 int main() {
     if (!setupUiWithFixtures()) {
         fprintf(stderr, "Failed to setup UI test environment\n");
@@ -519,6 +653,7 @@ int main() {
     RUN_TEST(test_navigation_filters_and_az_rail);
     RUN_TEST(test_detail_view_play_and_now_playing);
     RUN_TEST(test_player_browse_and_dev_modals);
+    RUN_TEST(test_series_authors_home_cover_loading);
     RUN_TEST(test_auth_qr_and_wake_touch_swallow);
     RUN_TEST(test_ota_update_modal);
 
