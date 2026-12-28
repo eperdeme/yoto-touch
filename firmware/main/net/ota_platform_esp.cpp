@@ -13,6 +13,8 @@
 #include "esp_https_ota.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "mbedtls/sha256.h"
 
 static const char *TAG = "ota";
 
@@ -67,7 +69,7 @@ OtaPartitionInfo ota_platform_partition_info() {
 }
 
 bool ota_platform_flash(const std::string &firmwareUrl, const OtaProgressCb &onProgress,
-                        std::string &outError) {
+                        std::string &outError, const std::string &expectedSha256) {
     outError.clear();
 
     esp_http_client_config_t httpCfg = {};
@@ -154,6 +156,55 @@ bool ota_platform_flash(const std::string &firmwareUrl, const OtaProgressCb &onP
 
     if (onProgress) onProgress(100, finalReadU, finalTotalU);
     vTaskDelay(pdMS_TO_TICKS(50));  // Let Core 1's 30 ms LVGL timer render "Verifying firmware...".
+
+    if (!expectedSha256.empty()) {
+        const esp_partition_t *updatePart = esp_ota_get_next_update_partition(nullptr);
+        if (!updatePart || finalReadU == 0 || finalReadU > updatePart->size) {
+            outError = "Cannot verify OTA partition";
+            ESP_LOGE(TAG, "%s", outError.c_str());
+            esp_https_ota_abort(handle);
+            return false;
+        }
+
+        mbedtls_sha256_context ctx;
+        mbedtls_sha256_init(&ctx);
+        bool hashOk = (mbedtls_sha256_starts(&ctx, 0) == 0);
+        uint8_t buf[4096];
+        uint32_t offset = 0;
+        while (hashOk && offset < finalReadU) {
+            size_t chunk = std::min((size_t)sizeof(buf), (size_t)(finalReadU - offset));
+            if (esp_partition_read(updatePart, offset, buf, chunk) != ESP_OK ||
+                mbedtls_sha256_update(&ctx, buf, chunk) != 0) {
+                hashOk = false;
+                break;
+            }
+            offset += (uint32_t)chunk;
+            if ((offset & 0xFFFFu) == 0) vTaskDelay(1);
+        }
+        uint8_t digest[32] = {};
+        if (hashOk && mbedtls_sha256_finish(&ctx, digest) != 0) hashOk = false;
+        mbedtls_sha256_free(&ctx);
+
+        if (!hashOk) {
+            outError = "Firmware SHA-256 read failed";
+            ESP_LOGE(TAG, "%s", outError.c_str());
+            esp_https_ota_abort(handle);
+            return false;
+        }
+
+        char hex[65] = {};
+        for (int i = 0; i < 32; i++) {
+            snprintf(hex + i * 2, 3, "%02x", digest[i]);
+        }
+        if (expectedSha256 != hex) {
+            outError = "Firmware SHA-256 mismatch";
+            ESP_LOGE(TAG, "SHA-256 mismatch: expected=%s actual=%s",
+                     expectedSha256.c_str(), hex);
+            esp_https_ota_abort(handle);
+            return false;
+        }
+        ESP_LOGI(TAG, "firmware SHA-256 verified (%s)", hex);
+    }
 
     err = esp_https_ota_finish(handle);
     if (err != ESP_OK) {

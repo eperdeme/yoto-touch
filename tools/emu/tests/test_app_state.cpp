@@ -249,12 +249,95 @@ static bool test_dominant_accent_extraction() {
     return true;
 }
 
+static bool test_favorites_bedtime_and_ota_channel() {
+    resetAppState();
+    app_state_replace_library(sampleMetas());
+
+    // Favorites toggle + ordering + limit + NVS persistence
+    TEST_ASSERT(!app_state_is_favorite("c1"));
+    TEST_ASSERT(app_state_toggle_favorite("c1"));
+    TEST_ASSERT(app_state_toggle_favorite("c3"));
+    TEST_ASSERT(app_state_is_favorite("c1"));
+    TEST_ASSERT(app_state_is_favorite("c3"));
+    TEST_ASSERT_STR_EQ(g_app.favoriteCardIds[0], "c3");
+    TEST_ASSERT_STR_EQ(g_app.favoriteCardIds[1], "c1");
+
+    g_app.currentSource = "favorites";
+    app_state_apply_view(0);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 2u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, "c3");
+    TEST_ASSERT_STR_EQ(app_state_visible_card(1)->id, "c1");
+
+    TEST_ASSERT(!app_state_toggle_favorite("c3"));
+    TEST_ASSERT(!app_state_is_favorite("c3"));
+
+    for (int i = 0; i < 20; i++) {
+        app_state_toggle_favorite("fav-" + std::to_string(i));
+    }
+    TEST_ASSERT_EQ(g_app.favoriteCardIds.size(), (size_t)FAVORITES_LIMIT);
+
+    // Bedtime hour wrap logic
+    TEST_ASSERT(app_state_is_bedtime_hour(19, 19, 7));
+    TEST_ASSERT(app_state_is_bedtime_hour(23, 19, 7));
+    TEST_ASSERT(app_state_is_bedtime_hour(0, 19, 7));
+    TEST_ASSERT(app_state_is_bedtime_hour(6, 19, 7));
+    TEST_ASSERT(!app_state_is_bedtime_hour(7, 19, 7));
+    TEST_ASSERT(!app_state_is_bedtime_hour(12, 19, 7));
+    TEST_ASSERT(app_state_is_bedtime_hour(14, 13, 15));
+    TEST_ASSERT(!app_state_is_bedtime_hour(15, 13, 15));
+    TEST_ASSERT(!app_state_is_bedtime_hour(10, 10, 10));
+
+    // Persist bedtime, dayThemeId, and OTA channel
+    g_app.bedtimeAutoEnabled = true;
+    g_app.bedtimeStartHour = 20;
+    g_app.bedtimeEndHour = 8;
+    g_app.bedtimeBrightness = 25;
+    g_app.dayThemeId = 5;
+    g_app.themeId = 3;
+    app_state_save_theme();
+    app_state_save_bedtime();
+    g_app.otaChannel = 1;
+    app_state_save_ota_channel();
+    TEST_ASSERT_STR_EQ(app_state_ota_manifest_url(), YOTO_OTA_UNSTABLE_MANIFEST_URL);
+
+    // Thread-safe page setter clamp
+    app_state_set_current_page(99);
+    TEST_ASSERT_EQ(g_app.currentPage, 0);
+    app_state_set_current_page(-5);
+    TEST_ASSERT_EQ(g_app.currentPage, 0);
+
+    // Reload from NVS
+    g_app = AppState();
+    app_state_init();
+    TEST_ASSERT(g_app.bedtimeAutoEnabled);
+    TEST_ASSERT_EQ(g_app.bedtimeStartHour, 20);
+    TEST_ASSERT_EQ(g_app.bedtimeEndHour, 8);
+    TEST_ASSERT_EQ(g_app.bedtimeBrightness, 25);
+    TEST_ASSERT_EQ(g_app.dayThemeId, 5);
+    TEST_ASSERT_EQ(g_app.themeId, 3);
+    TEST_ASSERT_EQ(g_app.otaChannel, 1);
+    TEST_ASSERT_EQ(g_app.favoriteCardIds.size(), (size_t)FAVORITES_LIMIT);
+    TEST_ASSERT_STR_EQ(app_state_ota_manifest_url(), YOTO_OTA_UNSTABLE_MANIFEST_URL);
+
+    // Cover single-item remove
+    uint8_t *buf = psram_alloc_aligned64(THUMB_BYTES);
+    TEST_ASSERT(buf != nullptr);
+    cover_cache_insert("rm-1", buf);
+    TEST_ASSERT(cover_cache_has("rm-1"));
+    bool detached = false;
+    cover_cache_remove("rm-1", [&](const lv_image_dsc_t *d) { detached = (d != nullptr); });
+    TEST_ASSERT(detached);
+    TEST_ASSERT(!cover_cache_has("rm-1"));
+    return true;
+}
+
 int main() {
     RUN_TEST(test_filters_and_sorting);
     RUN_TEST(test_recent_history_and_nvs_persistence);
     RUN_TEST(test_lru_cover_cache_eviction);
     RUN_TEST(test_natural_sort_and_case_insensitive_grouping);
     RUN_TEST(test_dominant_accent_extraction);
+    RUN_TEST(test_favorites_bedtime_and_ota_channel);
 
     printf("test_app_state: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

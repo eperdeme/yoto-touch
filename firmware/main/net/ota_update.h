@@ -25,6 +25,7 @@ struct OtaCheckResult {
     std::string currentVersion;
     std::string latestVersion;
     std::string firmwareUrl;
+    std::string expectedSha256;
     std::string error;
 };
 
@@ -45,15 +46,19 @@ int otaCompareVersions(const std::string &a, const std::string &b);
 std::string otaResolveUrl(const std::string &baseUrl, const std::string &relPath);
 
 // Parse an ESP Web Tools manifest.json for the ESP32-P4 app binary (offset 0x20000).
+// When allowPrerelease is true (Unstable channel), any version string different
+// from currentVersion is offered as an update.
 bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
-                      const std::string &currentVersion, OtaCheckResult &out);
+                      const std::string &currentVersion, OtaCheckResult &out,
+                      bool allowPrerelease = false);
 
 // Fetch and parse manifestUrl (call from netTask only).
-OtaCheckResult otaCheckForUpdate(const std::string &manifestUrl = YOTO_OTA_MANIFEST_URL);
+OtaCheckResult otaCheckForUpdate(const std::string &manifestUrl = YOTO_OTA_MANIFEST_URL,
+                                 bool allowPrerelease = false);
 
 // Stream-flash an HTTPS firmware binary using the platform backend (call from netTask only).
 bool otaPerformUpdate(const std::string &firmwareUrl, const OtaProgressCb &onProgress,
-                      std::string &outError);
+                      std::string &outError, const std::string &expectedSha256 = "");
 
 // Confirm running OTA app is healthy (cancels bootloader rollback if pending verify).
 void otaConfirmRunningApp();
@@ -63,6 +68,6 @@ OtaPartitionInfo otaGetPartitionInfo();
 
 // Platform backend hooks (ota_platform_esp.cpp on ESP32-P4, host_ota.cpp on host).
 bool ota_platform_flash(const std::string &firmwareUrl, const OtaProgressCb &onProgress,
-                        std::string &outError);
+                        std::string &outError, const std::string &expectedSha256 = "");
 void ota_platform_confirm_app();
 OtaPartitionInfo ota_platform_partition_info();

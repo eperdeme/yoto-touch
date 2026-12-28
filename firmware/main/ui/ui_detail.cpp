@@ -37,6 +37,8 @@ static lv_obj_t *s_descBox = nullptr;
 static lv_obj_t *s_descLbl = nullptr;
 static lv_obj_t *s_chaptersBox = nullptr;
 static lv_obj_t *s_playerTargetLbl = nullptr;
+static lv_obj_t *s_favBtn = nullptr;
+static lv_obj_t *s_favLbl = nullptr;
 static lv_obj_t *s_prevSeriesBtn = nullptr;
 static lv_obj_t *s_nextSeriesBtn = nullptr;
 
@@ -78,6 +80,8 @@ static void dismissDetail() {
     s_descLbl = nullptr;
     s_chaptersBox = nullptr;
     s_playerTargetLbl = nullptr;
+    s_favBtn = nullptr;
+    s_favLbl = nullptr;
     s_prevSeriesBtn = nullptr;
     s_nextSeriesBtn = nullptr;
     s_cardId.clear();
@@ -450,6 +454,46 @@ void ui_detail_open(const std::string &cardId, const std::string &title) {
     lv_obj_set_style_text_font(backLbl, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(backLbl, lv_color_hex(p.textPrimary), 0);
     lv_obj_center(backLbl);
+
+    // Favorite toggle button next to Back
+    auto updateFavBtn = [&]() {
+        if (!s_favBtn || !s_favLbl) return;
+        bool fav = app_state_is_favorite(s_cardId);
+        const auto &pal = theme::current();
+        lv_label_set_text(s_favLbl, fav ? (LV_SYMBOL_OK "  Favourited") : (LV_SYMBOL_PLUS "  Favourite"));
+        lv_obj_set_style_bg_color(
+            s_favBtn, lv_color_hex(fav ? theme::kAccentAmber : pal.bgBar), 0);
+        lv_obj_set_style_border_color(
+            s_favBtn, lv_color_hex(fav ? theme::kAccentAmber : pal.borderMuted), 0);
+        lv_obj_set_style_text_color(
+            s_favLbl, fav ? lv_color_white() : lv_color_hex(pal.textPrimary), 0);
+    };
+    s_favBtn = lv_button_create(s_detail);
+    lv_obj_set_size(s_favBtn, 168, 54);
+    lv_obj_align(s_favBtn, LV_ALIGN_TOP_LEFT, 172, 20);
+    lv_obj_set_style_radius(s_favBtn, 27, 0);
+    lv_obj_set_style_border_width(s_favBtn, 1, 0);
+    lv_obj_set_style_shadow_width(s_favBtn, 0, 0);
+    s_favLbl = lv_label_create(s_favBtn);
+    lv_obj_set_style_text_font(s_favLbl, &lv_font_montserrat_16, 0);
+    lv_obj_center(s_favLbl);
+    updateFavBtn();
+    lv_obj_add_event_cb(s_favBtn, [](lv_event_t *) {
+        if (s_cardId.empty()) return;
+        bool pinned = app_state_toggle_favorite(s_cardId);
+        if (s_favBtn && s_favLbl) {
+            const auto &pal = theme::current();
+            lv_label_set_text(s_favLbl, pinned ? (LV_SYMBOL_OK "  Favourited") : (LV_SYMBOL_PLUS "  Favourite"));
+            lv_obj_set_style_bg_color(
+                s_favBtn, lv_color_hex(pinned ? theme::kAccentAmber : pal.bgBar), 0);
+            lv_obj_set_style_border_color(
+                s_favBtn, lv_color_hex(pinned ? theme::kAccentAmber : pal.borderMuted), 0);
+            lv_obj_set_style_text_color(
+                s_favLbl, pinned ? lv_color_white() : lv_color_hex(pal.textPrimary), 0);
+        }
+        ui_show_toast(pinned ? "Added to Favourites" : "Removed from Favourites", false);
+        ui_grid_refresh_home();
+    }, LV_EVENT_CLICKED, nullptr);
 
     // Left: 320x320 framed cover + target player pill + series Prev/Next
     s_coverWrap = lv_obj_create(s_detail);

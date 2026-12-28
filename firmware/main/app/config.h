@@ -1,9 +1,10 @@
 #pragma once
 // App-wide configuration constants for CrowPanel Advanced 9" (1024x600).
 
-#define YOTO_TOUCH_VERSION       "2.1.1"
-#define YOTO_WEB_INSTALLER_URL "https://eperdeme.github.io/yoto-touch/"
-#define YOTO_OTA_MANIFEST_URL  YOTO_WEB_INSTALLER_URL "stable/manifest.json"
+#define YOTO_TOUCH_VERSION             "2.2.0"
+#define YOTO_WEB_INSTALLER_URL         "https://eperdeme.github.io/yoto-touch/"
+#define YOTO_OTA_MANIFEST_URL          YOTO_WEB_INSTALLER_URL "stable/manifest.json"
+#define YOTO_OTA_UNSTABLE_MANIFEST_URL YOTO_WEB_INSTALLER_URL "unstable/manifest.json"
 
 // Grid layout: 5x2 = 10 cards per page.
 #define GRID_COLS 5
@@ -23,8 +24,12 @@
 // ~200-card family library hot in RAM for instant page turns.
 #define COVER_CACHE_MAX_RESIDENT 240
 
-// Recent plays tracked in NVS.
+// Recent plays and pinned favorites tracked in NVS.
 #define RECENT_HISTORY_LIMIT 48
+#define FAVORITES_LIMIT      12
+
+// Delay before confirming a freshly booted OTA image as valid (cancels rollback).
+#define OTA_CONFIRM_DELAY_MS (20ULL * 1000ULL)
 
 // Idle backlight management.
 #define IDLE_DIM_MS       (60ULL * 1000ULL)

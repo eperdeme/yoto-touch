@@ -26,7 +26,7 @@ struct DeviceCodeResult {
 };
 DeviceCodeResult yotoStartDeviceFlow();
 
-// Poll for token completion. Returns "authorized", "pending", "expired" or "error".
+// Poll for token completion. Returns "authorized", "pending", "slow_down", "expired" or "error".
 std::string yotoPollDeviceFlow(const std::string &deviceCode);
 
 // Refresh access token if expired. Returns true on success.
@@ -49,6 +49,8 @@ bool yotoListDevices(std::vector<YotoDevice> &out);
 std::string yotoGetDeviceId();
 std::string yotoGetDeviceName();
 void yotoSetDevice(const std::string &deviceId, const std::string &name);
+// Update selected device in memory only (no NVS write; safe from Core 1 UI).
+void yotoSelectDeviceInMemory(const std::string &deviceId, const std::string &name);
 
 struct YotoDeviceState {
     int currentVolume = -1;
@@ -58,6 +60,7 @@ struct YotoDeviceState {
     int dayMode = -1;
     bool online = true;
     std::string activeCardId;
+    std::string activeChapterKey;
     std::string playbackStatus;
 };
 bool yotoFetchDeviceState(YotoDeviceState &out);
@@ -100,6 +103,8 @@ struct YotoCardDetail {
     std::vector<YotoChapter> chapters;
 };
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out);
+// Parse chapters from cached SD sidecar JSON only (no network I/O).
+bool yotoParseCachedCardChapters(const std::string &cardId, std::vector<YotoChapter> &out);
 bool yotoFetchRawContentJson(const std::string &cardId, std::string &outJson);
 // Raw GET /card/family/library body (diagnostics export; call from netTask only).
 bool yotoFetchRawLibraryJson(std::string &outJson);
@@ -112,7 +117,7 @@ bool yotoStop();
 bool yotoSetVolume(int vol);
 
 // ---------- Cover download ----------
-// Download PNG cover and decode to a newly allocated 64-byte aligned PSRAM
+// Download PNG or JPEG cover and decode to a newly allocated 64-byte aligned PSRAM
 // RGB565 buffer of thumbSize x thumbSize (letterboxed). Caller owns *outRgb565
 // and must free it with heap_caps_free().
 bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSize);

@@ -30,7 +30,7 @@ LDFLAGS_COMMON="$SAN_FLAGS -lpthread"
 
 # Build & cache liblvgl.a
 LVGL_LIB="$BUILD_DIR/liblvgl.a"
-if [ ! -f "$LVGL_LIB" ]; then
+if [ ! -f "$LVGL_LIB" ] || [ "$EMU_DIR/lv_conf.h" -nt "$LVGL_LIB" ]; then
   echo "[emu] Building liblvgl.a ($FLAVOR)..."
   mapfile -t LVGL_SRCS < <(find "$LVGL_DIR/src" -name '*.c' \
     ! -path '*/draw/nxp/*' ! -path '*/draw/renesas/*' ! -path '*/draw/vg_lite/*' \
@@ -71,6 +71,9 @@ EMU_SRCS=(
   "$MAIN_DIR/net/net_task.cpp"
   "$MAIN_DIR/ui/ui.cpp"
   "$MAIN_DIR/ui/ui_grid.cpp"
+  "$MAIN_DIR/ui/ui_home.cpp"
+  "$MAIN_DIR/ui/ui_library.cpp"
+  "$MAIN_DIR/ui/ui_browse.cpp"
   "$MAIN_DIR/ui/ui_detail.cpp"
   "$MAIN_DIR/ui/ui_modals.cpp"
 )

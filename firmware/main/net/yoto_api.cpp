@@ -21,6 +21,10 @@
 
 #include <ArduinoJson.h>
 #include <pngle.h>
+#include "lvgl.h"
+#if defined(LV_USE_TJPGD) && LV_USE_TJPGD
+#include "src/libs/tjpgd/tjpgd.h"
+#endif
 
 #include "http_util.h"
 #include "storage/sd_cache.h"
@@ -60,15 +64,53 @@ static bool contains(const PsramString &hay, const char *needle) {
 }
 
 // Replace common UTF-8 punctuation not present in LVGL's built-in ASCII Montserrat
-// fonts (em/en dash, curly quotes, ellipsis, NBSP) and trim surrounding whitespace.
+// fonts (em/en dash, curly quotes, ellipsis, NBSP, Latin-1 accents) and trim whitespace.
+static const char *foldLatin1(uint8_t c2) {
+    switch (c2) {
+    case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: return "A";
+    case 0x86: return "AE";
+    case 0x87: return "C";
+    case 0x88: case 0x89: case 0x8A: case 0x8B: return "E";
+    case 0x8C: case 0x8D: case 0x8E: case 0x8F: return "I";
+    case 0x90: return "D";
+    case 0x91: return "N";
+    case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x98: return "O";
+    case 0x99: case 0x9A: case 0x9B: case 0x9C: return "U";
+    case 0x9D: return "Y";
+    case 0x9F: return "ss";
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5: return "a";
+    case 0xA6: return "ae";
+    case 0xA7: return "c";
+    case 0xA8: case 0xA9: case 0xAA: case 0xAB: return "e";
+    case 0xAC: case 0xAD: case 0xAE: case 0xAF: return "i";
+    case 0xB0: return "d";
+    case 0xB1: return "n";
+    case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB8: return "o";
+    case 0xB9: case 0xBA: case 0xBB: case 0xBC: return "u";
+    case 0xBD: case 0xBF: return "y";
+    default: return nullptr;
+    }
+}
+
 static std::string sanitizeText(const std::string &in) {
     std::string out;
     out.reserve(in.size());
     for (size_t i = 0; i < in.size(); ) {
         uint8_t c = (uint8_t)in[i];
-        if (c == 0xC2 && i + 1 < in.size() && (uint8_t)in[i + 1] == 0xA0) {
-            out += ' ';
-            i += 2;
+        if (c == 0xC2 && i + 1 < in.size()) {
+            uint8_t c2 = (uint8_t)in[i + 1];
+            if (c2 == 0xA0) { out += ' '; i += 2; continue; }
+            if (c2 == 0xAB || c2 == 0xBB) { out += '"'; i += 2; continue; }
+            out += in[i++];
+        } else if (c == 0xC3 && i + 1 < in.size()) {
+            const char *rep = foldLatin1((uint8_t)in[i + 1]);
+            if (rep) { out += rep; i += 2; continue; }
+            out += in[i++];
+        } else if (c == 0xC5 && i + 1 < in.size()) {
+            uint8_t c2 = (uint8_t)in[i + 1];
+            if (c2 == 0x92) { out += "OE"; i += 2; continue; }
+            if (c2 == 0x93) { out += "oe"; i += 2; continue; }
+            out += in[i++];
         } else if (c == 0xE2 && i + 2 < in.size() && (uint8_t)in[i + 1] == 0x80) {
             uint8_t c2 = (uint8_t)in[i + 2];
             if (c2 == 0x93 || c2 == 0x94) { out += '-'; i += 3; continue; }
@@ -296,7 +338,7 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
     std::string clientId = device_config_client_id();
     if (clientId.empty()) return "error";
     std::string body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
-                       "&device_code=" + deviceCode +
+                       "&device_code=" + urlEncode(deviceCode) +
                        "&client_id=" + urlEncode(clientId);
     HttpResponse resp = httpPost(std::string(AUTH_BASE) + "/oauth/token",
                                  body, "application/x-www-form-urlencoded");
@@ -323,7 +365,8 @@ std::string yotoPollDeviceFlow(const std::string &deviceCode) {
         JsonDocument doc(&s_jsonAllocator);
         if (deserializeJson(doc, resp.body.c_str(), resp.body.size()) == DeserializationError::Ok) {
             std::string err = jsonString(doc["error"]);
-            if (err == "authorization_pending" || err == "slow_down") return "pending";
+            if (err == "authorization_pending") return "pending";
+            if (err == "slow_down") return "slow_down";
             if (err == "expired_token") return "expired";
         }
     }
@@ -550,6 +593,20 @@ std::string yotoGetDeviceName() {
     return name;
 }
 
+void yotoSelectDeviceInMemory(const std::string &deviceId, const std::string &name) {
+    lockAuth();
+    if (s_deviceId != deviceId || s_deviceName != name) {
+        s_deviceId = deviceId;
+        s_deviceName = name;
+        s_cachedMaxVolumeKnown = false;
+        s_cachedMaxVolumeLimit = 100;
+        s_volumeLimitFetchedMs = 0;
+        s_configEndpointSupported = true;
+        s_statusEndpointSupported = true;
+    }
+    unlockAuth();
+}
+
 void yotoSetDevice(const std::string &deviceId, const std::string &name) {
     lockAuth();
     if (s_deviceId != deviceId || s_deviceName != name) {
@@ -577,7 +634,12 @@ bool yotoFetchDeviceState(YotoDeviceState &out) {
     int dayMode = -1;
     bool gotAny = false;
 
-    if (s_configEndpointSupported) {
+    lockAuth();
+    bool tryConfig = s_configEndpointSupported;
+    bool tryStatus = s_statusEndpointSupported;
+    unlockAuth();
+
+    if (tryConfig) {
         PsramString cfgBody;
         int st = apiGetOptional("/device-v2/" + did + "/config", cfgBody);
         if (st == 200 && !cfgBody.empty()) {
@@ -592,11 +654,13 @@ bool yotoFetchDeviceState(YotoDeviceState &out) {
             }
         } else if (st == 403 || st == 404) {
             ESP_LOGI(TAG, "/device-v2/.../config not available (%d), disabling", st);
-            s_configEndpointSupported = false;
+            lockAuth();
+            if (s_deviceId == did) s_configEndpointSupported = false;
+            unlockAuth();
         }
     }
 
-    if (s_statusEndpointSupported) {
+    if (tryStatus) {
         PsramString stBody;
         int st = apiGetOptional("/device-v2/" + did + "/status", stBody);
         if (st == 200 && !stBody.empty()) {
@@ -617,12 +681,18 @@ bool yotoFetchDeviceState(YotoDeviceState &out) {
                 std::string active = jsonString(status["activeCard"]);
                 if (active.empty()) active = jsonString(status["cardId"]);
                 if (active != "none") out.activeCardId = active;
+                std::string chKey = jsonString(status["chapterKey"]);
+                if (chKey.empty()) chKey = jsonString(status["currentChapterKey"]);
+                if (chKey.empty()) chKey = jsonString(status["chapter"]);
+                if (chKey != "none") out.activeChapterKey = chKey;
                 out.playbackStatus = jsonString(status["playbackStatus"]);
                 gotAny = true;
             }
         } else if (st == 403 || st == 404) {
             ESP_LOGI(TAG, "/device-v2/.../status not available (%d), disabling", st);
-            s_statusEndpointSupported = false;
+            lockAuth();
+            if (s_deviceId == did) s_statusEndpointSupported = false;
+            unlockAuth();
         }
     }
 
@@ -634,9 +704,13 @@ bool yotoFetchDeviceState(YotoDeviceState &out) {
     if (selectedLimit >= 0) {
         out.maxVolumeLimit = selectedLimit;
         out.maxKnown = true;
-        s_cachedMaxVolumeLimit = selectedLimit;
-        s_cachedMaxVolumeKnown = true;
-        s_volumeLimitFetchedMs = uptimeMs();
+        lockAuth();
+        if (s_deviceId == did) {
+            s_cachedMaxVolumeLimit = selectedLimit;
+            s_cachedMaxVolumeKnown = true;
+            s_volumeLimitFetchedMs = uptimeMs();
+        }
+        unlockAuth();
     }
     out.currentVolume = currentVolume;
     out.dayMode = dayMode;
@@ -1032,20 +1106,34 @@ static std::string cardIdFromDetailJson(const std::string &cardJson) {
     return id;
 }
 
+static bool jsonLooksRich(const std::string &json) {
+    return json.find("\"chapters\"") != std::string::npos ||
+           json.find("\"description\"") != std::string::npos;
+}
+
 static void cacheLibraryDetailSidecars(const char *json, size_t len) {
     if (!sdcache::ready() || !json || !len) return;
     unsigned saved = 0;
     forEachCardObject(json, len, [&](const char *objStart, size_t objLen) {
         std::string cardJson(objStart, objLen);
         std::string id = cardIdFromDetailJson(cardJson);
-        if (!id.empty() && !sdcache::hasDetailJson(id) &&
-            sdcache::saveDetailJson(id, cardJson.c_str(), cardJson.size())) {
-            saved++;
+        if (!id.empty()) {
+            std::string existing;
+            if (!sdcache::loadDetailJson(id, existing)) {
+                if (sdcache::saveDetailJson(id, cardJson.c_str(), cardJson.size())) {
+                    saved++;
+                }
+            } else if (existing != cardJson &&
+                       (jsonLooksRich(cardJson) || !jsonLooksRich(existing))) {
+                if (sdcache::saveDetailJson(id, cardJson.c_str(), cardJson.size())) {
+                    saved++;
+                }
+            }
         }
         vTaskDelay(1);
         return true;
     });
-    if (saved) ESP_LOGI(TAG, "cached %u card detail sidecars", saved);
+    if (saved) ESP_LOGI(TAG, "cached/updated %u card detail sidecars", saved);
 }
 
 static void fillDetailFromObjects(JsonObjectConst card, JsonObjectConst meta,
@@ -1273,6 +1361,17 @@ bool yotoFetchRawLibraryJson(std::string &outJson) {
     return true;
 }
 
+bool yotoParseCachedCardChapters(const std::string &cardId, std::vector<YotoChapter> &out) {
+    out.clear();
+    if (cardId.empty()) return false;
+    std::string cachedJson;
+    if (!sdcache::loadDetailJson(cardId, cachedJson)) return false;
+    YotoCardDetail det;
+    if (!parseCardDetailJson(cachedJson, det) || det.chapters.empty()) return false;
+    out = std::move(det.chapters);
+    return true;
+}
+
 bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
     out = YotoCardDetail();
 
@@ -1332,11 +1431,13 @@ bool yotoFetchCardDetail(const std::string &cardId, YotoCardDetail &out) {
 bool yotoPlayCard(const std::string &cardId, const std::string &chapterKey) {
     std::string did = yotoGetDeviceId();
     if (did.empty()) return false;
-    std::string payload = "{\"uri\":\"https://yoto.io/" + cardId + "\"";
+    JsonDocument doc(&s_jsonAllocator);
+    doc["uri"] = "https://yoto.io/" + cardId;
     if (!chapterKey.empty()) {
-        payload += ",\"chapterKey\":\"" + chapterKey + "\"";
+        doc["chapterKey"] = chapterKey;
     }
-    payload += "}";
+    std::string payload;
+    serializeJson(doc, payload);
     return apiPost("/device-v2/" + did + "/command/card/start", payload);
 }
 
@@ -1361,12 +1462,21 @@ bool yotoStop() {
 bool yotoSetVolume(int vol) {
     std::string did = yotoGetDeviceId();
     if (did.empty()) return false;
-    if ((s_configEndpointSupported || s_statusEndpointSupported) &&
-        (!s_cachedMaxVolumeKnown || uptimeMs() - s_volumeLimitFetchedMs > kVolumeLimitTtlMs)) {
+
+    lockAuth();
+    bool needFetch = (s_configEndpointSupported || s_statusEndpointSupported) &&
+                     (!s_cachedMaxVolumeKnown || uptimeMs() - s_volumeLimitFetchedMs > kVolumeLimitTtlMs);
+    unlockAuth();
+
+    if (needFetch) {
         YotoDeviceState state;
         yotoFetchDeviceState(state);
     }
+
+    lockAuth();
     int limit = s_cachedMaxVolumeKnown ? s_cachedMaxVolumeLimit : 100;
+    unlockAuth();
+
     vol = std::max(0, std::min(limit, vol));
     std::string payload = "{\"volume\":" + std::to_string(vol) + "}";
     return apiPost("/device-v2/" + did + "/command/volume/set", payload);
@@ -1501,6 +1611,134 @@ static std::string appendImageResizeParams(const std::string &url, int width, in
     return out;
 }
 
+static bool isYotoCdnUrl(const std::string &url) {
+    size_t schemeEnd = url.find("://");
+    size_t hostStart = (schemeEnd == std::string::npos) ? 0 : (schemeEnd + 3);
+    size_t hostEnd = url.find_first_of("/?:#", hostStart);
+    std::string host = (hostEnd == std::string::npos)
+                           ? url.substr(hostStart)
+                           : url.substr(hostStart, hostEnd - hostStart);
+    toLowerInPlace(host);
+    auto endsWith = [&](const char *suffix) -> bool {
+        size_t slen = strlen(suffix);
+        if (host.size() < slen) return false;
+        return host.compare(host.size() - slen, slen, suffix) == 0;
+    };
+    return host == "yotoplay.com" || endsWith(".yotoplay.com") ||
+           host == "yoto.io" || endsWith(".yoto.io");
+}
+
+#if defined(LV_USE_TJPGD) && LV_USE_TJPGD
+struct JpegCoverDecode {
+    const uint8_t *src = nullptr;
+    size_t srcSize = 0;
+    size_t srcPos = 0;
+    uint8_t *rgb565 = nullptr;
+    int thumbSize = THUMB_SIZE;
+    int jpgW = 0;
+    int jpgH = 0;
+    int outW = 0;
+    int outH = 0;
+    int offX = 0;
+    int offY = 0;
+};
+
+static size_t tjpgdInput(JDEC *jd, uint8_t *buff, size_t nbyte) {
+    JpegCoverDecode *ctx = static_cast<JpegCoverDecode *>(jd->device);
+    if (!ctx || !ctx->src) return 0;
+    size_t avail = (ctx->srcPos < ctx->srcSize) ? (ctx->srcSize - ctx->srcPos) : 0;
+    size_t n = std::min(nbyte, avail);
+    if (buff && n > 0) {
+        memcpy(buff, ctx->src + ctx->srcPos, n);
+    }
+    ctx->srcPos += n;
+    return n;
+}
+
+static int tjpgdOutput(JDEC *jd, void *bitmap, JRECT *rect) {
+    JpegCoverDecode *ctx = static_cast<JpegCoverDecode *>(jd->device);
+    if (!ctx || !ctx->rgb565 || !bitmap || !rect || ctx->jpgW <= 0 || ctx->jpgH <= 0) return 0;
+
+    const uint8_t *src = static_cast<const uint8_t *>(bitmap);
+    const int rw = (int)rect->right - (int)rect->left + 1;
+    const int sz = ctx->thumbSize;
+
+    for (int sy = (int)rect->top; sy <= (int)rect->bottom; sy++) {
+        int dy0 = ctx->offY + (int)((uint64_t)sy * ctx->outH / ctx->jpgH);
+        int dy1 = ctx->offY + (int)(((uint64_t)(sy + 1) * ctx->outH + ctx->jpgH - 1) / ctx->jpgH);
+        dy0 = std::max(0, std::min(sz, dy0));
+        dy1 = std::max(0, std::min(sz, dy1));
+        if (dy1 <= dy0) continue;
+
+        const uint8_t *srow = src + (size_t)(sy - (int)rect->top) * (size_t)rw * 3;
+        for (int sx = (int)rect->left; sx <= (int)rect->right; sx++) {
+            int dx0 = ctx->offX + (int)((uint64_t)sx * ctx->outW / ctx->jpgW);
+            int dx1 = ctx->offX + (int)(((uint64_t)(sx + 1) * ctx->outW + ctx->jpgW - 1) / ctx->jpgW);
+            dx0 = std::max(0, std::min(sz, dx0));
+            dx1 = std::max(0, std::min(sz, dx1));
+            if (dx1 <= dx0) continue;
+
+            const uint8_t *pxRgb = srow + (size_t)(sx - (int)rect->left) * 3;
+            uint16_t px = ((uint16_t)(pxRgb[0] >> 3) << 11) |
+                          ((uint16_t)(pxRgb[1] >> 2) << 5) |
+                          (uint16_t)(pxRgb[2] >> 3);
+            uint8_t lo = (uint8_t)(px & 0xFF);
+            uint8_t hi = (uint8_t)(px >> 8);
+            for (int yy = dy0; yy < dy1; yy++) {
+                uint8_t *drow = ctx->rgb565 + ((size_t)yy * sz + dx0) * 2;
+                for (int xx = dx0; xx < dx1; xx++) {
+                    drow[0] = lo;
+                    drow[1] = hi;
+                    drow += 2;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static bool decodeJpegCover(const uint8_t *data, size_t dataSize, uint8_t *rgb565, int sz) {
+    const size_t kWorkSize = 8192;
+    void *work = heap_caps_malloc(kWorkSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!work) return false;
+
+    JpegCoverDecode ctx;
+    ctx.src = data;
+    ctx.srcSize = dataSize;
+    ctx.rgb565 = rgb565;
+    ctx.thumbSize = sz;
+
+    JDEC jd = {};
+    JRESULT res = jd_prepare(&jd, tjpgdInput, work, kWorkSize, &ctx);
+    if (res != JDR_OK || jd.width == 0 || jd.height == 0) {
+        ESP_LOGW(TAG, "tjpgd prepare failed: %d", (int)res);
+        heap_caps_free(work);
+        return false;
+    }
+
+    ctx.jpgW = (int)jd.width;
+    ctx.jpgH = (int)jd.height;
+    ctx.outW = sz;
+    ctx.outH = sz;
+    if ((uint64_t)jd.width * sz > (uint64_t)jd.height * sz) {
+        ctx.outH = std::max(1, (int)((uint64_t)jd.height * sz / jd.width));
+    } else {
+        ctx.outW = std::max(1, (int)((uint64_t)jd.width * sz / jd.height));
+    }
+    ctx.offX = (sz - ctx.outW) / 2;
+    ctx.offY = (sz - ctx.outH) / 2;
+    fillRgb565Background(rgb565, (size_t)sz * sz, 0x1926);
+
+    res = jd_decomp(&jd, tjpgdOutput, 0);
+    heap_caps_free(work);
+    if (res != JDR_OK) {
+        ESP_LOGW(TAG, "tjpgd decomp failed: %d", (int)res);
+        return false;
+    }
+    return true;
+}
+#endif  // LV_USE_TJPGD
+
 bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSize) {
     if (outRgb565) *outRgb565 = nullptr;
     if (url.empty() || !outRgb565) return false;
@@ -1509,14 +1747,19 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
 
     const int sz = thumbSize > 0 ? thumbSize : THUMB_SIZE;
     const int quality = sz > 144 ? 85 : 70;
-    std::string resizedUrl = appendImageResizeParams(url, sz, quality);
+    std::string downloadUrl = isYotoCdnUrl(url)
+                                  ? appendImageResizeParams(url, sz, quality)
+                                  : url;
 
     HttpHeaders headers = {{"Accept", "image/png,image/jpeg,*/*"}};
-    int got = httpDownload(resizedUrl, s_rawBuf, kRawBufSize, headers, 20000);
+    int got = httpDownload(downloadUrl, s_rawBuf, kRawBufSize, headers, 20000);
     if (got <= 0) return false;
 
-    if (got < 4 || s_rawBuf[0] != 0x89 || s_rawBuf[1] != 'P' ||
-        s_rawBuf[2] != 'N' || s_rawBuf[3] != 'G') {
+    bool isPng = (got >= 4 && s_rawBuf[0] == 0x89 && s_rawBuf[1] == 'P' &&
+                  s_rawBuf[2] == 'N' && s_rawBuf[3] == 'G');
+    bool isJpg = (got >= 3 && s_rawBuf[0] == 0xFF && s_rawBuf[1] == 0xD8);
+
+    if (!isPng && !isJpg) {
         ESP_LOGW(TAG, "cover: unknown format (0x%02X 0x%02X)", s_rawBuf[0], s_rawBuf[1]);
         return false;
     }
@@ -1526,6 +1769,22 @@ bool yotoDownloadCover(const std::string &url, uint8_t **outRgb565, int thumbSiz
     if (!rgb565) {
         ESP_LOGW(TAG, "RGB565 alloc failed");
         return false;
+    }
+
+    if (isJpg) {
+#if defined(LV_USE_TJPGD) && LV_USE_TJPGD
+        if (!decodeJpegCover(s_rawBuf, (size_t)got, rgb565, sz)) {
+            heap_caps_free(rgb565);
+            return false;
+        }
+        psram_sync_c2m(rgb565, outBytes);
+        *outRgb565 = rgb565;
+        return true;
+#else
+        ESP_LOGW(TAG, "cover: JPEG received but LV_USE_TJPGD disabled");
+        heap_caps_free(rgb565);
+        return false;
+#endif
     }
 
     pngle_t *pngle = pngle_new();

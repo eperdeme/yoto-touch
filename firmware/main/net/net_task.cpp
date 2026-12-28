@@ -2,9 +2,11 @@
 // library sync, cover downloads, and player commands.
 #include "net_task.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <ctime>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "freertos/FreeRTOS.h"
@@ -34,6 +36,7 @@ enum NetCmd : uint8_t {
     NET_RESUME,
     NET_STOP,
     NET_VOLUME,
+    NET_SET_DEVICE,
     NET_FETCH_DEVICES,
     NET_FETCH_DEVICE_STATE,
     NET_FETCH_MANIFEST,
@@ -79,6 +82,7 @@ static std::atomic<bool> s_needsSetup{false};
 static bool s_manifestReady = false;
 static bool s_manifestOk = false;
 static std::vector<CardMeta> s_manifestCards;
+static std::vector<std::string> s_invalidatedCovers;
 
 static bool s_pageReady = false;
 static int  s_pageNum = -1;
@@ -108,10 +112,14 @@ static bool s_toastReady = false;
 static NetToast s_toast;
 
 static std::atomic<bool> s_otaInProgress{false};
+static std::atomic<bool> s_netTaskAlive{false};
 static bool s_otaStatusReady = false;
 static NetOtaStatus s_otaStatus;
+static std::string s_otaCheckUrl;
+static bool s_otaCheckAllowPrerelease = false;
 static std::string s_otaPendingUrl;
 static std::string s_otaPendingVersion;
+static std::string s_otaPendingSha256;
 
 static std::atomic<int> s_dumpSeq{0};
 static int s_dumpDoneSeq = 0;
@@ -175,14 +183,19 @@ static bool runDeviceFlow() {
     setAuthPrompt(true, dc.userCode, uri);
     postStatus("Pair with Yoto account");
 
+    int interval = std::max(1, dc.interval);
     int elapsed = 0;
     while (elapsed < dc.expiresIn) {
-        vTaskDelay(pdMS_TO_TICKS(dc.interval * 1000));
-        elapsed += dc.interval;
+        vTaskDelay(pdMS_TO_TICKS(interval * 1000));
+        elapsed += interval;
         std::string r = yotoPollDeviceFlow(dc.deviceCode);
         if (r == "authorized") {
             setAuthPrompt(false);
             return true;
+        }
+        if (r == "slow_down") {
+            interval += 5;
+            continue;
         }
         if (r == "expired" || r == "error") {
             setAuthPrompt(false);
@@ -198,8 +211,19 @@ static void syncLibraryNow() {
     YotoCardList cards;
     bool ok = yotoFetchLibrary(cards);
     std::vector<CardMeta> metas;
+    std::vector<std::string> invalidated;
     if (ok) {
+        std::unordered_map<std::string, std::string> prevCoverUrls;
+        app_state_lock();
+        prevCoverUrls.reserve(g_app.libraryCards.size() * 2 + 1);
+        for (const auto &c : g_app.libraryCards) {
+            if (!c.id.empty()) prevCoverUrls[c.id] = c.coverUrl;
+        }
+        app_state_unlock();
+
         metas.reserve(cards.size());
+        std::vector<std::string> validIds;
+        validIds.reserve(cards.size());
         for (const YotoCard &c : cards) {
             CardMeta m;
             m.id = c.cardId;
@@ -213,13 +237,26 @@ static void syncLibraryNow() {
             m.duration = c.duration;
             m.addedAt = c.addedAt;
             m.lastPlayedAt = c.lastPlayedAt;
+
+            auto pit = prevCoverUrls.find(m.id);
+            if (pit != prevCoverUrls.end() && pit->second != m.coverUrl) {
+                sdcache::removeCover(m.id);
+                sdcache::removeDetailCover(m.id);
+                invalidated.push_back(m.id);
+            }
+            validIds.push_back(m.id);
             metas.push_back(std::move(m));
         }
-        sdcache::saveManifest("p4-v9", metas);
+        sdcache::saveManifest("p4-v10", metas);
+        sdcache::pruneOrphans(validIds);
     }
 
     xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
     s_manifestCards = std::move(metas);
+    if (!invalidated.empty()) {
+        s_invalidatedCovers.insert(s_invalidatedCovers.end(),
+                                   invalidated.begin(), invalidated.end());
+    }
     s_manifestOk = ok;
     s_manifestReady = true;
     xSemaphoreGive(s_mboxMtx);
@@ -501,6 +538,18 @@ static void handleCommand(const NetRequest &req) {
             postCmdFailureToast("Volume");
         }
         break;
+    case NET_SET_DEVICE:
+        yotoSetDevice(req.strArg, req.strArg2);
+        if (board_wifi_connected()) {
+            YotoDeviceState st;
+            bool ok = yotoFetchDeviceState(st);
+            xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+            s_devState = st;
+            s_devStateOk = ok;
+            s_devStateReady = true;
+            xSemaphoreGive(s_mboxMtx);
+        }
+        break;
     case NET_FETCH_DEVICES:
         if (board_wifi_connected()) syncDevicesAndState();
         break;
@@ -599,6 +648,16 @@ static void handleCommand(const NetRequest &req) {
         }
         break;
     case NET_OTA_CHECK: {
+        std::string checkUrl;
+        bool allowPre = false;
+        xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+        checkUrl = s_otaCheckUrl;
+        allowPre = s_otaCheckAllowPrerelease;
+        xSemaphoreGive(s_mboxMtx);
+        if (checkUrl.empty()) {
+            checkUrl = YOTO_OTA_MANIFEST_URL;
+        }
+
         NetOtaStatus st;
         st.currentVersion = YOTO_TOUCH_VERSION;
         if (!board_wifi_connected()) {
@@ -617,11 +676,12 @@ static void handleCommand(const NetRequest &req) {
         s_otaStatusReady = true;
         xSemaphoreGive(s_mboxMtx);
 
-        OtaCheckResult res = otaCheckForUpdate();
+        OtaCheckResult res = otaCheckForUpdate(checkUrl, allowPre);
         st = NetOtaStatus{};
         st.currentVersion = res.currentVersion;
         st.latestVersion = res.latestVersion;
         st.firmwareUrl = res.firmwareUrl;
+        st.expectedSha256 = res.expectedSha256;
         if (!res.ok) {
             st.state = OtaState::Error;
             st.message = res.error.empty() ? "Update check failed" : res.error;
@@ -639,11 +699,16 @@ static void handleCommand(const NetRequest &req) {
         break;
     }
     case NET_OTA_INSTALL: {
-        std::string url, targetVer;
+        std::string url, targetVer, expectedSha, checkUrl;
+        bool allowPre = false;
         xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
         url = s_otaPendingUrl;
         targetVer = s_otaPendingVersion;
+        expectedSha = s_otaPendingSha256;
+        checkUrl = s_otaCheckUrl;
+        allowPre = s_otaCheckAllowPrerelease;
         xSemaphoreGive(s_mboxMtx);
+        if (checkUrl.empty()) checkUrl = YOTO_OTA_MANIFEST_URL;
 
         auto postOta = [&](const NetOtaStatus &st) {
             xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
@@ -656,6 +721,7 @@ static void handleCommand(const NetRequest &req) {
         st.currentVersion = YOTO_TOUCH_VERSION;
         st.latestVersion = targetVer;
         st.firmwareUrl = url;
+        st.expectedSha256 = expectedSha;
 
         if (!board_wifi_connected()) {
             st.state = OtaState::Error;
@@ -669,11 +735,12 @@ static void handleCommand(const NetRequest &req) {
             st.message = "Checking for updates...";
             postOta(st);
 
-            OtaCheckResult res = otaCheckForUpdate();
+            OtaCheckResult res = otaCheckForUpdate(checkUrl, allowPre);
             st = NetOtaStatus{};
             st.currentVersion = res.currentVersion;
             st.latestVersion = res.latestVersion;
             st.firmwareUrl = res.firmwareUrl;
+            st.expectedSha256 = res.expectedSha256;
             if (!res.ok) {
                 st.state = OtaState::Error;
                 st.message = res.error.empty() ? "Update check failed" : res.error;
@@ -688,6 +755,7 @@ static void handleCommand(const NetRequest &req) {
             }
             url = res.firmwareUrl;
             targetVer = res.latestVersion;
+            expectedSha = res.expectedSha256;
         }
 
         s_otaInProgress.store(true);
@@ -703,6 +771,7 @@ static void handleCommand(const NetRequest &req) {
         st.currentVersion = YOTO_TOUCH_VERSION;
         st.latestVersion = targetVer;
         st.firmwareUrl = url;
+        st.expectedSha256 = expectedSha;
         st.state = OtaState::Downloading;
         st.percent = 0;
         st.message = "Downloading v" + (targetVer.empty() ? std::string("update") : targetVer) + "...";
@@ -714,6 +783,7 @@ static void handleCommand(const NetRequest &req) {
             pst.currentVersion = YOTO_TOUCH_VERSION;
             pst.latestVersion = targetVer;
             pst.firmwareUrl = url;
+            pst.expectedSha256 = expectedSha;
             pst.downloadedBytes = dl;
             pst.totalBytes = tot;
             pst.percent = pct;
@@ -729,13 +799,14 @@ static void handleCommand(const NetRequest &req) {
                 }
             }
             postOta(pst);
-        }, err);
+        }, err, expectedSha);
 
         if (ok) {
             NetOtaStatus rst;
             rst.currentVersion = YOTO_TOUCH_VERSION;
             rst.latestVersion = targetVer;
             rst.firmwareUrl = url;
+            rst.expectedSha256 = expectedSha;
             rst.state = OtaState::Rebooting;
             rst.percent = 100;
             rst.message = "Update installed! Rebooting...";
@@ -750,6 +821,7 @@ static void handleCommand(const NetRequest &req) {
             est.currentVersion = YOTO_TOUCH_VERSION;
             est.latestVersion = targetVer;
             est.firmwareUrl = url;
+            est.expectedSha256 = expectedSha;
             est.state = OtaState::Error;
             est.message = err.empty() ? "Update failed" : err;
             postOta(est);
@@ -760,6 +832,7 @@ static void handleCommand(const NetRequest &req) {
 }
 
 static void netTask(void *) {
+    s_netTaskAlive.store(true);
     if (!device_config_is_ready()) {
         s_needsSetup.store(true);
         postStatus("Setup required");
@@ -877,6 +950,10 @@ void net_task_start() {
     xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 5, &s_taskHandle, 0);
 }
 
+bool net_task_is_alive() {
+    return s_netTaskAlive.load();
+}
+
 uint32_t net_task_stack_hwm() {
     return s_taskHandle ? (uint32_t)uxTaskGetStackHighWaterMark(s_taskHandle) : 0;
 }
@@ -888,6 +965,9 @@ void net_pause()                                       { sendReq(NET_PAUSE); }
 void net_resume()                                      { sendReq(NET_RESUME); }
 void net_stop()                                        { sendReq(NET_STOP); }
 void net_set_volume(int vol)                           { sendReq(NET_VOLUME, vol); }
+void net_set_device(const std::string &deviceId, const std::string &name) {
+    sendReq(NET_SET_DEVICE, 0, deviceId.c_str(), name.c_str());
+}
 void net_fetch_devices()                               { sendReq(NET_FETCH_DEVICES); }
 void net_fetch_device_state()                          { sendReq(NET_FETCH_DEVICE_STATE); }
 void net_fetch_manifest()                              { sendReq(NET_FETCH_MANIFEST); }
@@ -933,15 +1013,22 @@ void net_fill_cover(int libraryIndex) {
 }
 void net_sign_out()                                    { sendReq(NET_SIGN_OUT); }
 
-void net_ota_check() {
+void net_ota_check(const std::string &manifestUrl, bool allowPrerelease) {
+    if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    s_otaCheckUrl = manifestUrl;
+    s_otaCheckAllowPrerelease = allowPrerelease;
+    xSemaphoreGive(s_mboxMtx);
     sendReq(NET_OTA_CHECK);
 }
 
-void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion) {
+void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion,
+                     const std::string &expectedSha256) {
     if (!s_mboxMtx) s_mboxMtx = xSemaphoreCreateMutex();
     xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
     s_otaPendingUrl = firmwareUrl;
     s_otaPendingVersion = targetVersion;
+    s_otaPendingSha256 = expectedSha256;
     xSemaphoreGive(s_mboxMtx);
     sendReq(NET_OTA_INSTALL);
 }
@@ -1025,6 +1112,20 @@ bool net_pop_manifest(bool &outOk, std::vector<CardMeta> &outCards) {
     }
     xSemaphoreGive(s_mboxMtx);
     return ready;
+}
+
+bool net_pop_invalidated_covers(std::vector<std::string> &outIds) {
+    outIds.clear();
+    if (!s_mboxMtx) return false;
+    xSemaphoreTake(s_mboxMtx, portMAX_DELAY);
+    if (s_invalidatedCovers.empty()) {
+        xSemaphoreGive(s_mboxMtx);
+        return false;
+    }
+    outIds = std::move(s_invalidatedCovers);
+    s_invalidatedCovers.clear();
+    xSemaphoreGive(s_mboxMtx);
+    return true;
 }
 
 bool net_pop_page_ready(int &outPage) {

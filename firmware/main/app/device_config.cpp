@@ -31,10 +31,12 @@ static void ensureMutex() {
     if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
 }
 
+#if defined(WIFI_SSID) || defined(WIFI_PASSWORD) || defined(YOTO_CLIENT_ID)
 static bool isPlaceholder(const char *val, const char *placeholder) {
     if (!val || !val[0]) return true;
     return placeholder && strcmp(val, placeholder) == 0;
 }
+#endif
 
 static std::string compiledDefaultSsid() {
 #ifdef WIFI_SSID

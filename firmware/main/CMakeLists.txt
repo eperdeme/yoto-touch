@@ -16,6 +16,9 @@ idf_component_register(
         "net/net_task.cpp"
         "ui/ui.cpp"
         "ui/ui_grid.cpp"
+        "ui/ui_home.cpp"
+        "ui/ui_library.cpp"
+        "ui/ui_browse.cpp"
         "ui/ui_detail.cpp"
         "ui/ui_modals.cpp"
     INCLUDE_DIRS "."
@@ -40,5 +43,6 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE
+    -Wall -Wextra
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17>
 )

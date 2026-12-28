@@ -62,6 +62,14 @@ bool startsWith(const std::string &s, const char *prefix) {
     return s.rfind(prefix, 0) == 0;
 }
 
+bool isValidSha256Hex(const std::string &s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int otaCompareVersions(const std::string &a, const std::string &b) {
@@ -111,7 +119,8 @@ std::string otaResolveUrl(const std::string &baseUrl, const std::string &relPath
 }
 
 bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
-                      const std::string &currentVersion, OtaCheckResult &out) {
+                      const std::string &currentVersion, OtaCheckResult &out,
+                      bool allowPrerelease) {
     out = OtaCheckResult{};
     out.currentVersion = currentVersion;
 
@@ -135,6 +144,7 @@ bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
     }
 
     const char *appPath = nullptr;
+    const char *appSha = nullptr;
     bool foundChip = false;
     for (JsonObject build : builds) {
         const char *chip = build["chipFamily"] | "";
@@ -147,6 +157,8 @@ bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
                 const char *p = part["path"] | "";
                 if (p[0]) {
                     appPath = p;
+                    const char *sha = part["sha256"] | "";
+                    if (sha[0]) appSha = sha;
                     break;
                 }
             }
@@ -163,6 +175,16 @@ bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
         return false;
     }
 
+    if (appSha) {
+        std::string shaStr(appSha);
+        for (char &ch : shaStr) ch = (char)std::tolower((unsigned char)ch);
+        if (!isValidSha256Hex(shaStr)) {
+            out.error = "Invalid SHA-256 in manifest";
+            return false;
+        }
+        out.expectedSha256 = std::move(shaStr);
+    }
+
     std::string resolved = otaResolveUrl(manifestUrl, appPath);
     if (!startsWith(resolved, "https://")) {
         out.error = "HTTPS required for firmware URL";
@@ -172,11 +194,13 @@ bool otaParseManifest(const std::string &json, const std::string &manifestUrl,
     out.ok = true;
     out.latestVersion = ver;
     out.firmwareUrl = std::move(resolved);
-    out.updateAvailable = (otaCompareVersions(out.latestVersion, currentVersion) > 0);
+    out.updateAvailable = allowPrerelease
+                              ? (out.latestVersion != currentVersion)
+                              : (otaCompareVersions(out.latestVersion, currentVersion) > 0);
     return true;
 }
 
-OtaCheckResult otaCheckForUpdate(const std::string &manifestUrl) {
+OtaCheckResult otaCheckForUpdate(const std::string &manifestUrl, bool allowPrerelease) {
     OtaCheckResult out;
     out.currentVersion = YOTO_TOUCH_VERSION;
 
@@ -191,19 +215,19 @@ OtaCheckResult otaCheckForUpdate(const std::string &manifestUrl) {
     }
 
     std::string body(res.body.data(), res.body.size());
-    otaParseManifest(body, manifestUrl, YOTO_TOUCH_VERSION, out);
+    otaParseManifest(body, manifestUrl, YOTO_TOUCH_VERSION, out, allowPrerelease);
     return out;
 }
 
 bool otaPerformUpdate(const std::string &firmwareUrl, const OtaProgressCb &onProgress,
-                      std::string &outError) {
+                      std::string &outError, const std::string &expectedSha256) {
     if (!startsWith(firmwareUrl, "https://")) {
         outError = "HTTPS required";
         return false;
     }
-    // Release any cached cover CDN TLS session before allocating the OTA TLS session.
+    // Release any cached cover CDN / API TLS sessions before allocating the OTA TLS session.
     httpCloseKeepAlive();
-    return ota_platform_flash(firmwareUrl, onProgress, outError);
+    return ota_platform_flash(firmwareUrl, onProgress, outError, expectedSha256);
 }
 
 void otaConfirmRunningApp() {

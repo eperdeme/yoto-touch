@@ -63,6 +63,7 @@
 #define LV_USE_WIN        0
 
 #define LV_USE_QRCODE 1
+#define LV_USE_TJPGD 1
 
 #define LV_USE_THEME_DEFAULT 1
 #define LV_THEME_DEFAULT_DARK 1

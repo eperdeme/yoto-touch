@@ -84,6 +84,10 @@ def validate_manifest(manifest_path: pathlib.Path, base_dir: pathlib.Path) -> di
         m = re.fullmatch(r"v=([0-9a-f]{16})", query)
         if not m or m.group(1) != sha16(bin_file):
             raise SystemExit(f"FAIL: {label} stale or missing cache hash on {raw_path}")
+        if "sha256" in p:
+            full_sha = hashlib.sha256(bin_file.read_bytes()).hexdigest()
+            if p["sha256"] != full_sha:
+                raise SystemExit(f"FAIL: {label} sha256 mismatch on {rel}")
         ranges.append((off, end, rel))
 
     if seen_offsets != set(EXPECTED_OFFSETS):

@@ -94,6 +94,22 @@ static bool test_parse_manifest() {
     // Malformed JSON
     TEST_ASSERT(!otaParseManifest("{not json", manifestUrl, "2.0.2", res));
     TEST_ASSERT(!res.ok);
+
+    // Valid SHA-256 + Unstable prerelease check
+    const std::string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const std::string shaJson = std::string(R"({"version":"2.1.1-dev+abc1234","builds":[{"chipFamily":"ESP32-P4","parts":[{"path":"firmware/yoto_touch.bin?v=0123456789abcdef","offset":131072,"sha256":")") + sha + R"("}]}]})";
+    TEST_ASSERT(otaParseManifest(shaJson, manifestUrl, "2.1.1", res, false));
+    TEST_ASSERT(!res.updateAvailable);  // Stable channel ignores prerelease <= current
+    TEST_ASSERT_STR_EQ(res.expectedSha256, sha);
+    TEST_ASSERT(otaParseManifest(shaJson, manifestUrl, "2.1.1", res, true));
+    TEST_ASSERT(res.updateAvailable);   // Unstable channel offers different build string
+    TEST_ASSERT(otaParseManifest(shaJson, manifestUrl, "2.1.1-dev+abc1234", res, true));
+    TEST_ASSERT(!res.updateAvailable);  // Same build -> up to date
+
+    // Malformed SHA-256 rejected
+    const std::string badShaJson = R"({"version":"2.2.0","builds":[{"chipFamily":"ESP32-P4","parts":[{"path":"firmware/yoto_touch.bin","offset":131072,"sha256":"tooshort"}]}]})";
+    TEST_ASSERT(!otaParseManifest(badShaJson, manifestUrl, "2.1.1", res));
+    TEST_ASSERT(!res.ok);
     return true;
 }
 
@@ -161,11 +177,13 @@ static bool test_perform_update_and_partition_hooks() {
         return true;
     });
 
+    const std::string expectedSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     TEST_ASSERT(otaPerformUpdate("https://eperdeme.github.io/yoto-touch/stable/firmware/yoto_touch.bin",
                                  [&](int pct, uint32_t, uint32_t) { seenPct.push_back(pct); },
-                                 err));
+                                 err, expectedSha));
     TEST_ASSERT_EQ(host_http_keepalive_closes(), 1);
     TEST_ASSERT_EQ(host_ota_flash_calls().size(), 1u);
+    TEST_ASSERT_STR_EQ(host_ota_last_expected_sha256(), expectedSha);
     TEST_ASSERT_EQ(seenPct.size(), 3u);
     TEST_ASSERT_EQ(seenPct[0], 25);
     TEST_ASSERT_EQ(seenPct[1], 75);

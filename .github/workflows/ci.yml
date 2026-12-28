@@ -18,6 +18,10 @@ jobs:
           key: lvgl-v9.6.1
       - name: Run unit, UI, and screenshot smoke tests
         run: bash tools/emu/tests/run.sh
+      - name: Validate web installer JS & release/installer scripts
+        run: |
+          node --check web/installer.js
+          python3 -m py_compile tools/check_installer.py tools/check_release.py
       - name: Render PNG screenshots
         run: bash tools/make_screens.sh tools/emu/build/screens
       - name: Upload rendered screenshots

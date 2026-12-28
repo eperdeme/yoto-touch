@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,7 @@
 #include "app/config.h"
 #include "board/board.h"
 #include "net/net_task.h"
+#include "net/ota_update.h"
 #include "storage/sd_cache.h"
 
 static const char *TAG = "ui";
@@ -31,12 +33,17 @@ static lv_obj_t *s_authOverlay = nullptr;
 static std::string s_authShownCode;
 
 static bool s_screenDimmed = false;
+static bool s_bedtimeOverrideActive = false;
 static uint32_t s_lastPrefetchMs = 0;
 static uint32_t s_lastDevPollMs = 0;
+static uint32_t s_lastBedtimeCheckMs = 0;
 static uint64_t s_lastLocalActionMs = 0;
+static uint64_t s_uiStartMs = 0;
+static bool s_otaConfirmed = false;
 
 static lv_obj_t *s_toastBox = nullptr;
 static lv_timer_t *s_toastTimer = nullptr;
+static lv_timer_t *s_saveUiTimer = nullptr;
 
 static uint64_t nowMs() {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
@@ -316,12 +323,37 @@ void ui_note_local_playback_action() {
     s_lastLocalActionMs = nowMs();
 }
 
+void ui_schedule_save_ui() {
+    if (s_saveUiTimer) {
+        lv_timer_reset(s_saveUiTimer);
+        return;
+    }
+    s_saveUiTimer = lv_timer_create([](lv_timer_t *t) {
+        s_saveUiTimer = nullptr;
+        lv_timer_delete(t);
+        app_state_save_ui();
+    }, 3000, nullptr);
+    lv_timer_set_repeat_count(s_saveUiTimer, 1);
+}
+
+bool ui_is_bedtime_override_active() {
+    return s_bedtimeOverrideActive;
+}
+
+static uint32_t effectiveActiveBrightness() {
+    if (s_bedtimeOverrideActive) {
+        return std::min((uint32_t)g_app.brightness, (uint32_t)g_app.bedtimeBrightness);
+    }
+    return (uint32_t)g_app.brightness;
+}
+
 void ui_play_card_now(const std::string &cardId, const std::string &chapterKey) {
     if (cardId.empty()) return;
     ui_note_local_playback_action();
     app_state_remember_played(cardId);
     g_app.nowPlayingId = cardId;
     g_app.nowPlayingTitle = app_state_title_for_id(cardId);
+    g_app.nowPlayingChapterKey = chapterKey;
     g_app.isPlaying = true;
     ui_grid_update_now_playing();
     net_play_card(cardId, chapterKey);
@@ -350,12 +382,49 @@ static void fadeBacklightTo(uint32_t target) {
     lv_anim_start(&a);
 }
 
+void ui_eval_bedtime_for_hour(int hour) {
+    bool wantBedtime = g_app.bedtimeAutoEnabled &&
+                       app_state_is_bedtime_hour(hour, g_app.bedtimeStartHour, g_app.bedtimeEndHour);
+    if (wantBedtime && !s_bedtimeOverrideActive) {
+        s_bedtimeOverrideActive = true;
+        g_app.themeId = theme::kThemeBedtime;
+        theme::set_theme(theme::kThemeBedtime);
+        ui_grid_apply_theme();
+        if (!board_screen_is_off() && !s_screenDimmed) {
+            fadeBacklightTo(effectiveActiveBrightness());
+        }
+    } else if (!wantBedtime && s_bedtimeOverrideActive) {
+        s_bedtimeOverrideActive = false;
+        g_app.themeId = g_app.dayThemeId;
+        theme::set_theme(g_app.dayThemeId);
+        ui_grid_apply_theme();
+        if (!board_screen_is_off() && !s_screenDimmed) {
+            fadeBacklightTo(effectiveActiveBrightness());
+        }
+    }
+}
+
+static void tickBedtimeSchedule() {
+    if (!g_app.bedtimeAutoEnabled && !s_bedtimeOverrideActive) return;
+    if (!g_app.bedtimeAutoEnabled && s_bedtimeOverrideActive) {
+        ui_eval_bedtime_for_hour(-1);
+        return;
+    }
+    time_t now = time(nullptr);
+    if (now < 1700000000) return;
+    struct tm localTm = {};
+    if (!localtime_r(&now, &localTm)) return;
+    ui_eval_bedtime_for_hour(localTm.tm_hour);
+}
+
 static void tickIdleBacklight() {
+    uint32_t activeBl = effectiveActiveBrightness();
     if (net_ota_in_progress()) {
         if (board_screen_is_off() || s_screenDimmed) {
+            board_display_set_sleep(false);
             board_screen_set_off(false);
             s_screenDimmed = false;
-            fadeBacklightTo(g_app.brightness);
+            fadeBacklightTo(activeBl);
         }
         return;
     }
@@ -369,21 +438,24 @@ static void tickIdleBacklight() {
             board_screen_set_off(true);
             s_screenDimmed = false;
             board_backlight_set(0);
+            board_display_set_sleep(true);
         }
     } else if (idle >= IDLE_DIM_MS) {
         if (board_screen_is_off()) {
+            board_display_set_sleep(false);
             board_screen_set_off(false);
         }
         if (!s_screenDimmed) {
             s_screenDimmed = true;
-            uint32_t dim = std::min((uint32_t)g_app.brightness, (uint32_t)BL_DIM_PERCENT);
+            uint32_t dim = std::min(activeBl, (uint32_t)BL_DIM_PERCENT);
             fadeBacklightTo(dim);
         }
     } else {
         if (board_screen_is_off() || s_screenDimmed) {
+            board_display_set_sleep(false);
             board_screen_set_off(false);
             s_screenDimmed = false;
-            fadeBacklightTo(g_app.brightness);
+            fadeBacklightTo(activeBl);
         }
     }
 }
@@ -413,6 +485,12 @@ static int nextPrefetchPage() {
 
 static void uiPollTimerCb(lv_timer_t *) {
     tickIdleBacklight();
+
+    // Defer OTA rollback confirmation until both UI timer and netTask run healthy.
+    if (!s_otaConfirmed && net_task_is_alive() && (nowMs() - s_uiStartMs >= OTA_CONFIRM_DELAY_MS)) {
+        otaConfirmRunningApp();
+        s_otaConfirmed = true;
+    }
 
     // 0. USB provisioning setup overlay
     static bool s_setupShownByNet = false;
@@ -448,7 +526,14 @@ static void uiPollTimerCb(lv_timer_t *) {
         }
     }
 
-    // 3. Library manifest sync result
+    // 3. Library manifest sync result & cover invalidations
+    std::vector<std::string> invalidatedIds;
+    if (net_pop_invalidated_covers(invalidatedIds)) {
+        for (const std::string &id : invalidatedIds) {
+            cover_cache_remove(id, ui_grid_detach_cover_dsc);
+        }
+    }
+
     bool manifestOk = false;
     std::vector<CardMeta> newCards;
     if (net_pop_manifest(manifestOk, newCards)) {
@@ -516,6 +601,9 @@ static void uiPollTimerCb(lv_timer_t *) {
                 g_app.nowPlayingId = devState.activeCardId;
                 g_app.nowPlayingTitle = app_state_title_for_id(devState.activeCardId);
             }
+            if (!devState.activeChapterKey.empty()) {
+                g_app.nowPlayingChapterKey = devState.activeChapterKey;
+            }
             if (devState.playbackStatus == "playing") {
                 g_app.isPlaying = true;
             } else if (devState.playbackStatus == "paused") {
@@ -524,6 +612,7 @@ static void uiPollTimerCb(lv_timer_t *) {
                 g_app.isPlaying = false;
                 g_app.nowPlayingId.clear();
                 g_app.nowPlayingTitle.clear();
+                g_app.nowPlayingChapterKey.clear();
             }
         }
         ui_modals_on_device_state(devState);
@@ -569,10 +658,29 @@ static void uiPollTimerCb(lv_timer_t *) {
         s_lastDevPollMs = now;
         net_fetch_device_state();
     }
+
+    // 8c. Auto-bedtime schedule check (every 10s once SNTP clock is valid)
+    if (now - s_lastBedtimeCheckMs > 10000) {
+        s_lastBedtimeCheckMs = now;
+        tickBedtimeSchedule();
+    }
 }
 
 void ui_init() {
     lvgl_port_lock(0);
+
+    s_uiStartMs = nowMs();
+    s_otaConfirmed = false;
+    s_bedtimeOverrideActive = false;
+    s_screenDimmed = false;
+    s_lastPrefetchMs = 0;
+    s_lastDevPollMs = 0;
+    s_lastBedtimeCheckMs = 0;
+    s_lastLocalActionMs = 0;
+    if (s_saveUiTimer) {
+        lv_timer_delete(s_saveUiTimer);
+        s_saveUiTimer = nullptr;
+    }
 
     theme::set_theme(g_app.themeId);
     lv_obj_t *scr = lv_screen_active();

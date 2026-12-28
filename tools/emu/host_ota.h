@@ -17,3 +17,4 @@ void host_ota_set_partition_info(const OtaPartitionInfo &info);
 
 int host_ota_confirm_count();
 std::vector<std::string> host_ota_flash_calls();
+std::string host_ota_last_expected_sha256();

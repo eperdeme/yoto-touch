@@ -10,6 +10,7 @@ MockOtaFlashHandler s_flashHandler;
 OtaPartitionInfo s_partInfo{"ota_0", "valid", false};
 int s_confirmCount = 0;
 std::vector<std::string> s_flashCalls;
+std::string s_lastExpectedSha;
 
 }  // namespace
 
@@ -19,6 +20,7 @@ void host_ota_reset() {
     s_partInfo = {"ota_0", "valid", false};
     s_confirmCount = 0;
     s_flashCalls.clear();
+    s_lastExpectedSha.clear();
 }
 
 void host_ota_set_flash_handler(MockOtaFlashHandler handler) {
@@ -41,12 +43,18 @@ std::vector<std::string> host_ota_flash_calls() {
     return s_flashCalls;
 }
 
+std::string host_ota_last_expected_sha256() {
+    std::lock_guard<std::mutex> lk(s_mtx);
+    return s_lastExpectedSha;
+}
+
 bool ota_platform_flash(const std::string &firmwareUrl, const OtaProgressCb &onProgress,
-                        std::string &outError) {
+                        std::string &outError, const std::string &expectedSha256) {
     MockOtaFlashHandler h;
     {
         std::lock_guard<std::mutex> lk(s_mtx);
         s_flashCalls.push_back(firmwareUrl);
+        s_lastExpectedSha = expectedSha256;
         h = s_flashHandler;
     }
     if (!h) {

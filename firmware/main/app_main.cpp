@@ -40,6 +40,6 @@ extern "C" void app_main(void) {
     board_backlight_set(g_app.brightness);
 
     net_task_start();
-    otaConfirmRunningApp();
+    // OTA rollback confirmation is deferred to ui.cpp until Core 1 + netTask run healthy.
     ESP_LOGI(TAG, "boot complete");
 }

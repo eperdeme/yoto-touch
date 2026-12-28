@@ -12,6 +12,7 @@
 // Grid & bars (ui_grid.cpp)
 void ui_grid_create(lv_obj_t *scr);
 void ui_grid_show_tab(int tab);  // 0 = Home, 1 = Library, 2 = Series, 3 = Authors
+void ui_grid_refresh_home();
 void ui_grid_apply_theme();
 void ui_grid_render();
 void ui_grid_apply_view(int targetPage);
@@ -26,10 +27,13 @@ void ui_grid_on_covers_ready(bool batchDone = true);
 bool ui_grid_is_loading();
 bool ui_grid_has_pending_page();
 
-// Play & toast helpers (ui.cpp)
+// Play, persistence & toast helpers (ui.cpp)
 void ui_play_card_now(const std::string &cardId, const std::string &chapterKey = "");
 void ui_note_local_playback_action();
 void ui_show_toast(const std::string &msg, bool isError = false);
+void ui_schedule_save_ui();
+void ui_eval_bedtime_for_hour(int hour);
+bool ui_is_bedtime_override_active();
 
 // Overlays & splash (ui.cpp)
 void ui_show_setup_overlay();

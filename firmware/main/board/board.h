@@ -34,6 +34,9 @@ extern "C" {
 // lvgl_port task; use lvgl_port_lock()/unlock() around all LVGL calls.
 esp_err_t board_display_init(void);
 
+// Put the LCD panel to sleep (true) or wake it (false) during idle-off.
+esp_err_t board_display_set_sleep(bool sleep);
+
 // Backlight brightness 0..100 (0 = off). Safe before/after display init.
 esp_err_t board_backlight_set(uint32_t brightness);
 uint32_t board_backlight_get(void);

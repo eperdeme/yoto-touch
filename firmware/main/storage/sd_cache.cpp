@@ -1,16 +1,17 @@
 // sd_cache.cpp — SD-backed cover/manifest cache over ESP-IDF VFS-FAT.
-// Port of the S3 SdFat implementation to POSIX stdio. The SDMMC driver DMAs
-// from internal RAM; we stage through a small stack bounce buffer so callers
-// can pass PSRAM pointers safely.
+// The SDMMC driver DMAs from internal RAM; we stage through a small internal
+// bounce buffer so callers can pass PSRAM pointers safely.
 #include "sd_cache.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <dirent.h>
 #include <unistd.h>
-#include <algorithm>
+#include <unordered_set>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -46,8 +47,29 @@ static std::string detailsDir()      { return rootDir() + "/details"; }
 static std::string detailsSigPath()  { return rootDir() + "/details.sig"; }
 static std::string manifestPath()    { return rootDir() + "/manifest.bin"; }
 
-static const uint8_t kManifestVersion = 8;
+static const uint8_t kManifestVersion = 9;
+static const size_t kMaxManifestFileBytes = 2 * 1024 * 1024;
 static bool s_ready = false;
+
+static bool isSafeId(const std::string &id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (unsigned char c : id) {
+        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+static uint32_t crc32Ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
 
 static bool ensureDir(const char *p) {
     struct stat st;
@@ -89,15 +111,25 @@ static long fileSize(const char *path) {
     return (long)st.st_size;
 }
 
-// Atomic write: <path>.tmp then rename.
+// Atomic write: <path>.tmp -> flush -> fsync -> close -> rename.
 static bool writeFileAtomic(const std::string &path, const uint8_t *data, size_t len) {
     std::string tmp = path + ".tmp";
     remove(tmp.c_str());
     FILE *f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
     bool ok = writeBounced(f, data, len);
-    fclose(f);
-    if (!ok) { remove(tmp.c_str()); return false; }
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok) {
+        int fd = fileno(f);
+        if (fd >= 0 && fsync(fd) != 0) {
+            ESP_LOGW(TAG, "fsync failed for %s", tmp.c_str());
+        }
+    }
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        remove(tmp.c_str());
+        return false;
+    }
     remove(path.c_str());
     return rename(tmp.c_str(), path.c_str()) == 0;
 }
@@ -129,13 +161,13 @@ static std::string coverPathIn(const std::string &dir, const std::string &id) {
 }
 
 static bool hasCoverIn(const std::string &dir, const std::string &id) {
-    if (!s_ready || id.empty()) return false;
+    if (!s_ready || !isSafeId(id)) return false;
     SdLock lk;
     return fileSize(coverPathIn(dir, id).c_str()) >= 0;
 }
 
 static bool loadCoverIn(const std::string &dir, const std::string &id, uint8_t *buf, size_t buf_bytes) {
-    if (!s_ready || id.empty() || !buf) return false;
+    if (!s_ready || !isSafeId(id) || !buf) return false;
     SdLock lk;
     std::string p = coverPathIn(dir, id);
     long sz = fileSize(p.c_str());
@@ -160,10 +192,14 @@ static bool loadCoverIn(const std::string &dir, const std::string &id, uint8_t *
 }
 
 static bool saveCoverIn(const std::string &dir, const std::string &id, const uint8_t *buf, size_t buf_bytes) {
-    if (!s_ready || id.empty() || !buf) return false;
+    if (!s_ready || !isSafeId(id) || !buf) return false;
     SdLock lk;
     ensureDir(dir.c_str());
     return writeFileAtomic(coverPathIn(dir, id), buf, buf_bytes);
+}
+
+static bool removeFilePath(const std::string &path) {
+    return remove(path.c_str()) == 0;
 }
 
 bool hasCover(const std::string &id) { return hasCoverIn(coversDir(), id); }
@@ -173,6 +209,11 @@ bool loadCover(const std::string &id, uint8_t *buf, size_t buf_bytes) {
 bool saveCover(const std::string &id, const uint8_t *buf, size_t buf_bytes) {
     return saveCoverIn(coversDir(), id, buf, buf_bytes);
 }
+bool removeCover(const std::string &id) {
+    if (!s_ready || !isSafeId(id)) return false;
+    SdLock lk;
+    return removeFilePath(coverPathIn(coversDir(), id));
+}
 
 bool hasDetailCover(const std::string &id) { return hasCoverIn(detailCoversDir(), id); }
 bool loadDetailCover(const std::string &id, uint8_t *buf, size_t buf_bytes) {
@@ -181,13 +222,18 @@ bool loadDetailCover(const std::string &id, uint8_t *buf, size_t buf_bytes) {
 bool saveDetailCover(const std::string &id, const uint8_t *buf, size_t buf_bytes) {
     return saveCoverIn(detailCoversDir(), id, buf, buf_bytes);
 }
+bool removeDetailCover(const std::string &id) {
+    if (!s_ready || !isSafeId(id)) return false;
+    SdLock lk;
+    return removeFilePath(coverPathIn(detailCoversDir(), id));
+}
 
 static std::string detailPath(const std::string &id) {
     return detailsDir() + "/" + id + ".json";
 }
 
 bool hasDetailJson(const std::string &id) {
-    if (!s_ready || id.empty()) return false;
+    if (!s_ready || !isSafeId(id)) return false;
     SdLock lk;
     long size = fileSize(detailPath(id).c_str());
     return size > 0 && size <= 64 * 1024;
@@ -195,7 +241,7 @@ bool hasDetailJson(const std::string &id) {
 
 bool loadDetailJson(const std::string &id, std::string &outJson) {
     outJson.clear();
-    if (!s_ready || id.empty()) return false;
+    if (!s_ready || !isSafeId(id)) return false;
     SdLock lk;
     std::string p = detailPath(id);
     long size = fileSize(p.c_str());
@@ -213,10 +259,16 @@ bool loadDetailJson(const std::string &id, std::string &outJson) {
 }
 
 bool saveDetailJson(const std::string &id, const char *json, size_t len) {
-    if (!s_ready || id.empty() || !json || !len || len > 64 * 1024) return false;
+    if (!s_ready || !isSafeId(id) || !json || !len || len > 64 * 1024) return false;
     SdLock lk;
     ensureDir(detailsDir().c_str());
     return writeFileAtomic(detailPath(id), (const uint8_t *)json, len);
+}
+
+bool removeDetailJson(const std::string &id) {
+    if (!s_ready || !isSafeId(id)) return false;
+    SdLock lk;
+    return removeFilePath(detailPath(id));
 }
 
 bool loadDetailsSignature(std::string &outSignature) {
@@ -243,97 +295,195 @@ bool saveDetailsSignature(const std::string &signature) {
     return writeFileAtomic(detailsSigPath(), (const uint8_t *)data.data(), data.size());
 }
 
-// ----- manifest (v8) -----
+// ----- manifest (v9 + IEEE CRC32 footer) -----
 
-static bool writeStr(FILE *f, const std::string &s) {
+static void appendByte(std::vector<uint8_t> &buf, uint8_t v) {
+    buf.push_back(v);
+}
+
+static void appendU16LE(std::vector<uint8_t> &buf, uint16_t v) {
+    buf.push_back((uint8_t)(v & 0xFF));
+    buf.push_back((uint8_t)((v >> 8) & 0xFF));
+}
+
+static void appendU32LE(std::vector<uint8_t> &buf, uint32_t v) {
+    buf.push_back((uint8_t)(v & 0xFF));
+    buf.push_back((uint8_t)((v >> 8) & 0xFF));
+    buf.push_back((uint8_t)((v >> 16) & 0xFF));
+    buf.push_back((uint8_t)((v >> 24) & 0xFF));
+}
+
+static void appendStr(std::vector<uint8_t> &buf, const std::string &s) {
     uint8_t len = (uint8_t)std::min((size_t)255, s.size());
-    if (fwrite(&len, 1, 1, f) != 1) return false;
-    if (len && fwrite(s.data(), 1, len, f) != len) return false;
+    buf.push_back(len);
+    if (len > 0) {
+        buf.insert(buf.end(), s.data(), s.data() + len);
+    }
+}
+
+static bool readU16LE(const uint8_t *data, size_t end, size_t &off, uint16_t &out) {
+    if (off + 2 > end) return false;
+    out = (uint16_t)data[off] | ((uint16_t)data[off + 1] << 8);
+    off += 2;
     return true;
 }
 
-static bool readStr(FILE *f, std::string &out) {
-    uint8_t len = 0;
-    if (fread(&len, 1, 1, f) != 1) return false;
-    char buf[256];
-    if (len > 0 && fread(buf, 1, len, f) != len) return false;
-    out.assign(buf, len);
+static bool readU32LE(const uint8_t *data, size_t end, size_t &off, uint32_t &out) {
+    if (off + 4 > end) return false;
+    out = (uint32_t)data[off] | ((uint32_t)data[off + 1] << 8) |
+          ((uint32_t)data[off + 2] << 16) | ((uint32_t)data[off + 3] << 24);
+    off += 4;
+    return true;
+}
+
+static bool readStrBuf(const uint8_t *data, size_t end, size_t &off, std::string &out) {
+    if (off + 1 > end) return false;
+    uint8_t len = data[off++];
+    if (off + len > end) return false;
+    out.assign((const char *)data + off, len);
+    off += len;
     return true;
 }
 
 bool saveManifest(const std::string &sig, const std::vector<CardMeta> &cards) {
     if (!s_ready || sig.size() > 255) return false;
     SdLock lk;
-    std::string mpath = manifestPath();
-    std::string tmp = mpath + ".tmp";
-    remove(tmp.c_str());
-    FILE *f = fopen(tmp.c_str(), "wb");
-    if (!f) return false;
 
-    bool ok = true;
-    ok = ok && fwrite(&kManifestVersion, 1, 1, f) == 1;
-    ok = ok && writeStr(f, sig);
+    std::vector<uint8_t> payload;
+    payload.reserve(64 + cards.size() * 128);
+    appendByte(payload, kManifestVersion);
+    appendStr(payload, sig);
     uint16_t n = (uint16_t)std::min((size_t)0xFFFF, cards.size());
-    uint8_t nb[2] = { (uint8_t)(n & 0xFF), (uint8_t)(n >> 8) };
-    ok = ok && fwrite(nb, 1, 2, f) == 2;
-    for (uint16_t i = 0; ok && i < n; i++) {
+    appendU16LE(payload, n);
+    for (uint16_t i = 0; i < n; i++) {
         const CardMeta &c = cards[i];
-        ok = ok && writeStr(f, c.id) && writeStr(f, c.title) && writeStr(f, c.author) &&
-             writeStr(f, c.coverUrl) && writeStr(f, c.shareType) &&
-             writeStr(f, c.playbackType) && writeStr(f, c.series);
-        int16_t seq = (int16_t)c.sequenceNumber;
-        uint8_t sb[2] = { (uint8_t)(seq & 0xFF), (uint8_t)((uint16_t)seq >> 8) };
-        ok = ok && fwrite(sb, 1, 2, f) == 2;
-        uint32_t dur = (uint32_t)std::max(0, c.duration);
-        uint8_t db[4] = { (uint8_t)(dur & 0xFF), (uint8_t)(dur >> 8),
-                          (uint8_t)(dur >> 16), (uint8_t)(dur >> 24) };
-        ok = ok && fwrite(db, 1, 4, f) == 4;
-        ok = ok && writeStr(f, c.addedAt) && writeStr(f, c.lastPlayedAt);
+        appendStr(payload, c.id);
+        appendStr(payload, c.title);
+        appendStr(payload, c.author);
+        appendStr(payload, c.coverUrl);
+        appendStr(payload, c.shareType);
+        appendStr(payload, c.playbackType);
+        appendStr(payload, c.series);
+        appendU16LE(payload, (uint16_t)(int16_t)c.sequenceNumber);
+        appendU32LE(payload, (uint32_t)std::max(0, c.duration));
+        appendStr(payload, c.addedAt);
+        appendStr(payload, c.lastPlayedAt);
     }
-    fclose(f);
-    if (!ok) { remove(tmp.c_str()); return false; }
-    remove(mpath.c_str());
-    return rename(tmp.c_str(), mpath.c_str()) == 0;
+
+    uint32_t crc = crc32Ieee(payload.data(), payload.size());
+    appendU32LE(payload, crc);
+    return writeFileAtomic(manifestPath(), payload.data(), payload.size());
 }
 
 bool loadManifest(std::string &outSig, std::vector<CardMeta> &out) {
     if (!s_ready) return false;
     SdLock lk;
-    FILE *f = fopen(manifestPath().c_str(), "rb");
-    if (!f) return false;
+    std::string p = manifestPath();
+    long sz = fileSize(p.c_str());
+    if (sz < 8 || (size_t)sz > kMaxManifestFileBytes) return false;
 
-    uint8_t version = 0;
-    if (fread(&version, 1, 1, f) != 1 || version != kManifestVersion) {
-        fclose(f);
-        ESP_LOGW(TAG, "manifest version mismatch (%u != %u), ignoring", version, kManifestVersion);
+    FILE *f = fopen(p.c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> raw((size_t)sz);
+    bool readOk = readBounced(f, raw.data(), raw.size());
+    fclose(f);
+    if (!readOk) return false;
+
+    size_t bodyEnd = raw.size() - 4;
+    if (raw[0] != kManifestVersion) {
+        ESP_LOGW(TAG, "manifest version mismatch (%u != %u), ignoring",
+                 (unsigned)raw[0], (unsigned)kManifestVersion);
         return false;
     }
-    if (!readStr(f, outSig)) { fclose(f); return false; }
-    uint8_t nb[2];
-    if (fread(nb, 1, 2, f) != 2) { fclose(f); return false; }
-    uint16_t n = nb[0] | (nb[1] << 8);
-    out.clear();
-    out.reserve(n);
+
+    size_t crcOff = bodyEnd;
+    uint32_t storedCrc = 0;
+    if (!readU32LE(raw.data(), raw.size(), crcOff, storedCrc)) return false;
+    uint32_t calcCrc = crc32Ieee(raw.data(), bodyEnd);
+    if (storedCrc != calcCrc) {
+        ESP_LOGW(TAG, "manifest CRC mismatch (stored=0x%08lx calc=0x%08lx), ignoring",
+                 (unsigned long)storedCrc, (unsigned long)calcCrc);
+        return false;
+    }
+
+    size_t off = 1;
+    std::string sig;
+    if (!readStrBuf(raw.data(), bodyEnd, off, sig)) return false;
+    uint16_t n = 0;
+    if (!readU16LE(raw.data(), bodyEnd, off, n)) return false;
+
+    std::vector<CardMeta> parsed;
+    parsed.reserve(n);
     for (uint16_t i = 0; i < n; i++) {
         CardMeta m;
-        if (!readStr(f, m.id) || !readStr(f, m.title) || !readStr(f, m.author) ||
-            !readStr(f, m.coverUrl) || !readStr(f, m.shareType) ||
-            !readStr(f, m.playbackType) || !readStr(f, m.series)) {
-            fclose(f);
+        uint16_t seqRaw = 0;
+        uint32_t durRaw = 0;
+        if (!readStrBuf(raw.data(), bodyEnd, off, m.id) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.title) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.author) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.coverUrl) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.shareType) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.playbackType) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.series) ||
+            !readU16LE(raw.data(), bodyEnd, off, seqRaw) ||
+            !readU32LE(raw.data(), bodyEnd, off, durRaw) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.addedAt) ||
+            !readStrBuf(raw.data(), bodyEnd, off, m.lastPlayedAt)) {
             return false;
         }
-        uint8_t sb[2];
-        if (fread(sb, 1, 2, f) != 2) { fclose(f); return false; }
-        m.sequenceNumber = (int16_t)(sb[0] | (sb[1] << 8));
-        uint8_t db[4];
-        if (fread(db, 1, 4, f) != 4) { fclose(f); return false; }
-        m.duration = (int)((uint32_t)db[0] | ((uint32_t)db[1] << 8) |
-                           ((uint32_t)db[2] << 16) | ((uint32_t)db[3] << 24));
-        if (!readStr(f, m.addedAt) || !readStr(f, m.lastPlayedAt)) { fclose(f); return false; }
-        if (!m.id.empty()) out.push_back(std::move(m));
+        m.sequenceNumber = (int16_t)seqRaw;
+        m.duration = (int)durRaw;
+        if (!m.id.empty()) parsed.push_back(std::move(m));
     }
-    fclose(f);
+    if (off != bodyEnd) return false;
+
+    outSig = std::move(sig);
+    out = std::move(parsed);
     return true;
+}
+
+static size_t pruneDir(const std::string &dirPath, const char *ext,
+                       const std::unordered_set<std::string> &valid) {
+    DIR *dir = opendir(dirPath.c_str());
+    if (!dir) return 0;
+    const size_t extLen = strlen(ext);
+    std::vector<std::string> toDelete;
+    struct dirent *e;
+    while ((e = readdir(dir)) != nullptr) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        std::string name(e->d_name);
+        if (name.size() <= extLen || name.compare(name.size() - extLen, extLen, ext) != 0) continue;
+        std::string stem = name.substr(0, name.size() - extLen);
+        if (valid.find(stem) == valid.end()) {
+            toDelete.push_back(dirPath + "/" + name);
+        }
+    }
+    closedir(dir);
+
+    size_t removed = 0;
+    for (const auto &p : toDelete) {
+        if (remove(p.c_str()) == 0) removed++;
+    }
+    return removed;
+}
+
+size_t pruneOrphans(const std::vector<std::string> &validIds) {
+    if (!s_ready || validIds.empty()) return 0;
+    SdLock lk;
+    std::unordered_set<std::string> valid;
+    valid.reserve(validIds.size() * 2 + 1);
+    for (const auto &id : validIds) {
+        if (isSafeId(id)) valid.insert(id);
+    }
+    if (valid.empty()) return 0;
+    size_t removed = 0;
+    removed += pruneDir(coversDir(), ".565", valid);
+    removed += pruneDir(detailCoversDir(), ".565", valid);
+    removed += pruneDir(detailsDir(), ".json", valid);
+    if (removed > 0) {
+        ESP_LOGI(TAG, "pruned %u orphan cache files", (unsigned)removed);
+    }
+    return removed;
 }
 
 static void sumDirFiles(const char *dirPath, uint32_t &count, uint64_t &bytes) {

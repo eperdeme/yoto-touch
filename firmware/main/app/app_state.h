@@ -44,19 +44,27 @@ struct AppState {
     PsramVector<CardMeta> libraryCards;
     PsramVector<uint16_t> visibleCardIdx;
     std::vector<std::string> recentCardIds;
+    std::vector<std::string> favoriteCardIds;
 
     std::string currentAuthor;
     std::string currentSeries;
     std::string currentSort = "title";  // title | title_desc | author | series
-    std::string currentSource;          // "" | recent | new | creative | purchased | podcasts
+    std::string currentSource;          // "" | recent | new | creative | purchased | podcasts | favorites
     int currentPage = 0;
     int restorePage = 0;
     uint8_t brightness = BL_ACTIVE_DEFAULT;
     uint8_t themeId = 0;
+    uint8_t dayThemeId = 0;
+    bool bedtimeAutoEnabled = false;
+    uint8_t bedtimeStartHour = 19;
+    uint8_t bedtimeEndHour = 7;
+    uint8_t bedtimeBrightness = 35;
+    uint8_t otaChannel = 0;  // 0 = Stable, 1 = Unstable
 
     // Live player state (updated locally on play/pause/stop/vol and from API)
     std::string nowPlayingId;
     std::string nowPlayingTitle;
+    std::string nowPlayingChapterKey;
     bool isPlaying = false;
     int volume = 50;
     int maxVolumeLimit = 100;
@@ -76,11 +84,20 @@ void app_state_load_ui();
 void app_state_save_ui();
 void app_state_save_brightness();
 void app_state_save_theme();
+void app_state_save_bedtime();
+bool app_state_is_bedtime_hour(int hour, int startHour, int endHour);
+void app_state_save_ota_channel();
+const char *app_state_ota_manifest_url();
 void app_state_remember_played(const std::string &cardId);
 int  app_state_recent_rank(const std::string &cardId);
+void app_state_save_favorites();
+bool app_state_is_favorite(const std::string &cardId);
+int  app_state_favorite_rank(const std::string &cardId);
+bool app_state_toggle_favorite(const std::string &cardId);
 
 // Library & view helpers
 int  app_state_max_page();
+void app_state_set_current_page(int page);
 const CardMeta *app_state_visible_card(int pos);
 const CardMeta *app_state_find_card(const std::string &cardId);
 std::string app_state_title_for_id(const std::string &cardId);
@@ -129,5 +146,7 @@ void cover_cache_clear_no_cover();
 // before freeing so LVGL widgets and image cache drop references safely.
 void cover_cache_evict(int keepStart, int keepEnd,
                        const std::function<void(const lv_image_dsc_t *)> &onBeforeFree);
+void cover_cache_remove(const std::string &id,
+                        const std::function<void(const lv_image_dsc_t *)> &onBeforeFree);
 void cover_cache_clear(const std::function<void(const lv_image_dsc_t *)> &onBeforeFree);
 size_t cover_cache_count();

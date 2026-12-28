@@ -70,10 +70,60 @@ static bool test_manifest_v8_roundtrip_and_version_mismatch() {
     std::string mpath = sd + "/yoto/manifest.bin";
     FILE *f = fopen(mpath.c_str(), "r+b");
     TEST_ASSERT(f != nullptr);
-    uint8_t badVer = 7;
+    uint8_t badVer = 8;
     fwrite(&badVer, 1, 1, f);
     fclose(f);
     TEST_ASSERT(!sdcache::loadManifest(outSig, out));
+
+    // Re-save valid v9 manifest, then flip a payload bit -> CRC32 must reject.
+    TEST_ASSERT(sdcache::saveManifest("sig-v9", in));
+    TEST_ASSERT(sdcache::loadManifest(outSig, out));
+    TEST_ASSERT_STR_EQ(outSig, "sig-v9");
+
+    f = fopen(mpath.c_str(), "r+b");
+    TEST_ASSERT(f != nullptr);
+    TEST_ASSERT(fseek(f, 5, SEEK_SET) == 0);
+    int origByte = fgetc(f);
+    TEST_ASSERT(origByte != EOF);
+    TEST_ASSERT(fseek(f, 5, SEEK_SET) == 0);
+    fputc(origByte ^ 0x55, f);
+    fclose(f);
+    TEST_ASSERT(!sdcache::loadManifest(outSig, out));
+    return true;
+}
+
+static bool test_path_safety_remove_and_prune_orphans() {
+    std::string sd = makeTempSd("sd3");
+    host_runtime_reset();
+    host_sd_set_root(sd);
+    host_sd_set_mounted(true);
+    TEST_ASSERT(sdcache::begin());
+
+    std::vector<uint8_t> cov(THUMB_BYTES, 0x22);
+    // Reject path traversal / invalid characters
+    TEST_ASSERT(!sdcache::saveCover("../escape", cov.data(), cov.size()));
+    TEST_ASSERT(!sdcache::saveCover("a/b", cov.data(), cov.size()));
+    TEST_ASSERT(!sdcache::hasCover("../escape"));
+    TEST_ASSERT(!sdcache::saveDetailJson("../evil", "{}", 2));
+
+    TEST_ASSERT(sdcache::saveCover("keep-1", cov.data(), cov.size()));
+    TEST_ASSERT(sdcache::saveCover("drop-1", cov.data(), cov.size()));
+    TEST_ASSERT(sdcache::saveDetailJson("keep-1", "{\"ok\":1}", 8));
+    TEST_ASSERT(sdcache::saveDetailJson("drop-1", "{\"ok\":0}", 8));
+    TEST_ASSERT(sdcache::saveDetailCover("drop-2", cov.data(), cov.size())); // size check doesn't matter for raw save
+
+    size_t pruned = sdcache::pruneOrphans({"keep-1"});
+    TEST_ASSERT_EQ(pruned, 3u);
+    TEST_ASSERT(sdcache::hasCover("keep-1"));
+    TEST_ASSERT(sdcache::hasDetailJson("keep-1"));
+    TEST_ASSERT(!sdcache::hasCover("drop-1"));
+    TEST_ASSERT(!sdcache::hasDetailJson("drop-1"));
+    TEST_ASSERT(!sdcache::hasDetailCover("drop-2"));
+
+    TEST_ASSERT(sdcache::removeCover("keep-1"));
+    TEST_ASSERT(!sdcache::hasCover("keep-1"));
+    TEST_ASSERT(sdcache::removeDetailJson("keep-1"));
+    TEST_ASSERT(!sdcache::hasDetailJson("keep-1"));
     return true;
 }
 
@@ -147,6 +197,7 @@ static bool test_covers_160_and_320_sidecars_and_purge() {
 int main() {
     RUN_TEST(test_manifest_v8_roundtrip_and_version_mismatch);
     RUN_TEST(test_covers_160_and_320_sidecars_and_purge);
+    RUN_TEST(test_path_safety_remove_and_prune_orphans);
 
     printf("test_sd_cache: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

@@ -10,6 +10,7 @@
 #include "storage/sd_cache.h"
 
 void net_task_start();
+bool net_task_is_alive();
 uint32_t net_task_stack_hwm();
 
 // Non-blocking enqueue helpers (called from LVGL UI thread on Core 1)
@@ -18,6 +19,7 @@ void net_pause();
 void net_resume();
 void net_stop();
 void net_set_volume(int vol);
+void net_set_device(const std::string &deviceId, const std::string &name);
 void net_fetch_devices();
 void net_fetch_device_state();
 void net_fetch_manifest();
@@ -27,8 +29,9 @@ void net_fetch_detail(const std::string &cardId);
 void net_fetch_detail_cover(const std::string &cardId);
 void net_fill_cover(int libraryIndex);
 void net_sign_out();
-void net_ota_check();
-void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion);
+void net_ota_check(const std::string &manifestUrl = "", bool allowPrerelease = false);
+void net_ota_install(const std::string &firmwareUrl, const std::string &targetVersion,
+                     const std::string &expectedSha256 = "");
 bool net_ota_in_progress();
 
 // Blocking helper (safe from console/non-UI tasks): asks Core-0 netTask to fetch
@@ -43,6 +46,7 @@ bool net_needs_setup();
 bool net_pop_status(std::string &outStatus);
 bool net_get_auth_prompt(bool &outActive, std::string &outUserCode, std::string &outUri);
 bool net_pop_manifest(bool &outOk, std::vector<CardMeta> &outCards);
+bool net_pop_invalidated_covers(std::vector<std::string> &outIds);
 bool net_pop_page_ready(int &outPage);
 bool net_pop_covers_ready(bool &outDone);
 bool net_pop_detail(std::string &outCardId, YotoCardDetail &outDetail);
@@ -66,6 +70,7 @@ struct NetOtaStatus {
     std::string currentVersion;
     std::string latestVersion;
     std::string firmwareUrl;
+    std::string expectedSha256;
     std::string message;
 };
 

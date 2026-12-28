@@ -1,5 +1,5 @@
 // http_util.cpp — esp_http_client wrapper with PSRAM body sink, cert bundle,
-// and keep-alive connection reuse for cover downloads.
+// and keep-alive connection reuse for cover downloads and api.yotoplay.com.
 #include "http_util.h"
 
 #include <cstdlib>
@@ -77,7 +77,30 @@ void applyHeaders(esp_http_client_handle_t client, const HttpHeaders &headers) {
     }
 }
 
+bool isApiKeepAliveUrl(const std::string &url) {
+    static const char kApiPrefix[] = "https://api.yotoplay.com/";
+    return url.rfind(kApiPrefix, 0) == 0;
+}
+
+std::string extractOrigin(const std::string &url) {
+    size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return "";
+    size_t pathStart = url.find('/', schemeEnd + 3);
+    return (pathStart == std::string::npos) ? url : url.substr(0, pathStart);
+}
+
 esp_http_client_handle_t s_dlClient = nullptr;
+esp_http_client_handle_t s_apiClient = nullptr;
+std::string s_apiOrigin;
+
+void closeApiClient() {
+    if (s_apiClient) {
+        esp_http_client_set_user_data(s_apiClient, nullptr);
+        esp_http_client_cleanup(s_apiClient);
+        s_apiClient = nullptr;
+    }
+    s_apiOrigin.clear();
+}
 
 }  // namespace
 
@@ -88,24 +111,56 @@ HttpResponse httpGet(const std::string &url, const HttpHeaders &headers,
     sink.out = &res.body;
     sink.maxBody = maxBody;
 
+    const bool useKeepAlive = isApiKeepAliveUrl(url);
+    const std::string origin = useKeepAlive ? extractOrigin(url) : "";
+
     for (int attempt = 0; attempt < 2; attempt++) {
         res.body.clear();
         res.status = -1;
         sink.overflow = false;
 
-        esp_http_client_handle_t client = makeClient(url, timeoutMs, &sink);
+        esp_http_client_handle_t client = nullptr;
+        if (useKeepAlive) {
+            if (s_apiClient && s_apiOrigin != origin) {
+                closeApiClient();
+            }
+            if (!s_apiClient) {
+                s_apiClient = makeClient(url, timeoutMs, &sink, true);
+                s_apiOrigin = origin;
+            } else {
+                esp_http_client_set_url(s_apiClient, url.c_str());
+                esp_http_client_set_timeout_ms(s_apiClient, timeoutMs);
+                esp_http_client_set_method(s_apiClient, HTTP_METHOD_GET);
+                esp_http_client_set_post_field(s_apiClient, nullptr, 0);
+                esp_http_client_delete_header(s_apiClient, "Content-Type");
+                esp_http_client_delete_header(s_apiClient, "Authorization");
+                esp_http_client_set_user_data(s_apiClient, &sink);
+            }
+            client = s_apiClient;
+        } else {
+            client = makeClient(url, timeoutMs, &sink, false);
+        }
         if (!client) return res;
         applyHeaders(client, headers);
 
         esp_err_t err = esp_http_client_perform(client);
         if (err == ESP_OK) {
             res.status = esp_http_client_get_status_code(client);
-            esp_http_client_cleanup(client);
+            if (useKeepAlive) {
+                esp_http_client_set_user_data(s_apiClient, nullptr);
+            } else {
+                esp_http_client_cleanup(client);
+            }
             return res;
         }
+
         ESP_LOGW(TAG, "GET %s failed: %s%s", url.c_str(), esp_err_to_name(err),
                  sink.overflow ? " (body too large)" : "");
-        esp_http_client_cleanup(client);
+        if (useKeepAlive) {
+            closeApiClient();
+        } else {
+            esp_http_client_cleanup(client);
+        }
         res.body.clear();
         if (sink.overflow || attempt == 1) break;
         vTaskDelay(pdMS_TO_TICKS(250));
@@ -121,22 +176,68 @@ HttpResponse httpPost(const std::string &url, const std::string &body,
     sink.out = &res.body;
     sink.maxBody = 256 * 1024;
 
-    esp_http_client_handle_t client = makeClient(url, timeoutMs, &sink);
-    if (!client) return res;
-    esp_http_client_set_method(client, HTTP_METHOD_POST);
-    if (contentType) esp_http_client_set_header(client, "Content-Type", contentType);
-    applyHeaders(client, headers);
-    esp_http_client_set_post_field(client, body.c_str(), body.size());
+    const bool useKeepAlive = isApiKeepAliveUrl(url);
+    const std::string origin = useKeepAlive ? extractOrigin(url) : "";
+    const int maxAttempts = useKeepAlive ? 2 : 1;
 
-    esp_err_t err = esp_http_client_perform(client);
-    if (err == ESP_OK) {
-        res.status = esp_http_client_get_status_code(client);
-    } else {
-        ESP_LOGW(TAG, "POST %s failed: %s", url.c_str(), esp_err_to_name(err));
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        res.body.clear();
+        res.status = -1;
+        sink.overflow = false;
+
+        bool reused = false;
+        esp_http_client_handle_t client = nullptr;
+        if (useKeepAlive) {
+            if (s_apiClient && s_apiOrigin != origin) {
+                closeApiClient();
+            }
+            if (!s_apiClient) {
+                s_apiClient = makeClient(url, timeoutMs, &sink, true);
+                s_apiOrigin = origin;
+            } else {
+                reused = true;
+                esp_http_client_set_url(s_apiClient, url.c_str());
+                esp_http_client_set_timeout_ms(s_apiClient, timeoutMs);
+                esp_http_client_delete_header(s_apiClient, "Content-Type");
+                esp_http_client_delete_header(s_apiClient, "Authorization");
+                esp_http_client_set_user_data(s_apiClient, &sink);
+            }
+            client = s_apiClient;
+        } else {
+            client = makeClient(url, timeoutMs, &sink, false);
+        }
+        if (!client) return res;
+
+        esp_http_client_set_method(client, HTTP_METHOD_POST);
+        if (contentType) esp_http_client_set_header(client, "Content-Type", contentType);
+        applyHeaders(client, headers);
+        esp_http_client_set_post_field(client, body.c_str(), body.size());
+
+        esp_err_t err = esp_http_client_perform(client);
+        if (err == ESP_OK) {
+            res.status = esp_http_client_get_status_code(client);
+            if (useKeepAlive) {
+                esp_http_client_set_user_data(s_apiClient, nullptr);
+            } else {
+                esp_http_client_cleanup(client);
+            }
+            return res;
+        }
+
+        if (useKeepAlive) {
+            closeApiClient();
+        } else {
+            esp_http_client_cleanup(client);
+        }
         res.status = -1;
         res.body.clear();
+
+        // Only retry POST if a previously open keep-alive socket failed (stale connection).
+        if (!reused || attempt == maxAttempts - 1) {
+            ESP_LOGW(TAG, "POST %s failed: %s", url.c_str(), esp_err_to_name(err));
+            break;
+        }
     }
-    esp_http_client_cleanup(client);
     return res;
 }
 
@@ -164,10 +265,14 @@ int httpDownload(const std::string &url, uint8_t *buf, size_t bufSize,
         int status = (err == ESP_OK) ? esp_http_client_get_status_code(s_dlClient) : -1;
 
         if (err == ESP_OK && status == 200) {
+            // Clear pointer to stack-local `sink` before returning so later
+            // disconnect events inside esp_http_client_cleanup() never dangle.
+            esp_http_client_set_user_data(s_dlClient, nullptr);
             return (int)sink.written;
         }
 
         // Transport failure or stale keep-alive connection: reset client and retry once.
+        esp_http_client_set_user_data(s_dlClient, nullptr);
         esp_http_client_cleanup(s_dlClient);
         s_dlClient = nullptr;
 
@@ -188,7 +293,9 @@ int httpDownload(const std::string &url, uint8_t *buf, size_t bufSize,
 
 void httpCloseKeepAlive() {
     if (s_dlClient) {
+        esp_http_client_set_user_data(s_dlClient, nullptr);
         esp_http_client_cleanup(s_dlClient);
         s_dlClient = nullptr;
     }
+    closeApiClient();
 }

@@ -373,6 +373,87 @@ static bool test_summary_sidecar_enriches_from_content_endpoint() {
     return true;
 }
 
+static bool test_oauth_slow_down_and_urlencode_and_latin1() {
+    std::string sd = makeTempSd("api8");
+    resetEnv(sd);
+
+    std::string lastPostBody;
+    host_http_set_handler([&](const HttpCall &c) -> HttpResponse {
+        if (c.url.find("/oauth/token") != std::string::npos) {
+            lastPostBody = c.body;
+            return {400, "{\"error\":\"slow_down\"}"};
+        }
+        if (c.url.find("/card/family/library") != std::string::npos) {
+            return {200, "{\"cards\":[{\"cardId\":\"fr-1\","
+                         "\"title\":\"Pok\\u00e9mon & Ast\\u00e9rix: Am\\u00e9lie Ni\\u00f1o \\u00dcber \\u0152uvre\"}]}"};
+        }
+        return {404, ""};
+    });
+
+    TEST_ASSERT_STR_EQ(yotoPollDeviceFlow("abc+def/ghi=1"), "slow_down");
+    TEST_ASSERT(lastPostBody.find("device_code=abc%2Bdef%2Fghi%3D1") != std::string::npos);
+
+    host_nvs_set_str("yoto_auth", "refresh", "ref-1");
+    host_nvs_set_str("yoto_auth", "access", "acc-1");
+    yotoApiInit();
+    YotoCardList cards;
+    TEST_ASSERT(yotoFetchLibrary(cards));
+    TEST_ASSERT_EQ(cards.size(), 1u);
+    TEST_ASSERT_STR_EQ(cards[0].title, "Pokemon & Asterix: Amelie Nino Uber OEuvre");
+
+    // In-memory device switch does NOT write NVS; yotoSetDevice does.
+    host_nvs_set_str("yoto_auth", "device", "dev-persisted");
+    yotoApiInit();
+    yotoSelectDeviceInMemory("dev-temp", "Temp Player");
+    TEST_ASSERT_STR_EQ(yotoGetDeviceId(), "dev-temp");
+    TEST_ASSERT_STR_EQ(host_nvs_get_str("yoto_auth", "device"), "dev-persisted");
+    yotoSetDevice("dev-new", "New Player");
+    TEST_ASSERT_STR_EQ(host_nvs_get_str("yoto_auth", "device"), "dev-new");
+    return true;
+}
+
+static bool test_external_cover_url_and_jpeg_decode() {
+    std::string sd = makeTempSd("api9");
+    resetEnv(sd);
+
+    // Minimal valid 8x8 grayscale baseline JPEG (SOI, DQT, SOF0, DHT, SOS, EOI).
+    static const uint8_t kTinyJpeg[] = {
+        0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
+        0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0xFF,
+        0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xC4, 0x00, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00,
+        0x3F, 0x00, 0x3F, 0xFF, 0xD9,
+    };
+
+    std::string seenUrl;
+    host_http_set_download_handler([&](const std::string &url, const HttpHeaders &) -> MockBinResponse {
+        seenUrl = url;
+        std::vector<uint8_t> jpg(kTinyJpeg, kTinyJpeg + sizeof(kTinyJpeg));
+        return {200, std::move(jpg)};
+    });
+
+    const std::string extUrl = "https://podcast.example.com/art.jpg?sig=abc";
+    uint8_t *rgb = nullptr;
+    TEST_ASSERT(yotoDownloadCover(extUrl, &rgb, 160));
+    TEST_ASSERT(rgb != nullptr);
+    TEST_ASSERT_EQ(((uintptr_t)rgb & 63u), 0u);
+    // External host must NOT get ?width=&quality= appended.
+    TEST_ASSERT_STR_EQ(seenUrl, extUrl);
+    // Decoded JPEG center pixel should be non-letterbox gray (~0x8410).
+    size_t midOff = (80 * 160 + 80) * 2;
+    uint16_t midPx = (uint16_t)rgb[midOff] | ((uint16_t)rgb[midOff + 1] << 8);
+    TEST_ASSERT(midPx != 0x1926u);
+    heap_caps_free(rgb);
+    return true;
+}
+
 int main() {
     RUN_TEST(test_device_code_flow_and_nvs_persistence);
     RUN_TEST(test_refresh_token_rotation_and_transient_safety);
@@ -381,6 +462,8 @@ int main() {
     RUN_TEST(test_multi_device_and_volume_clamping);
     RUN_TEST(test_cover_png_decode_and_letterbox);
     RUN_TEST(test_summary_sidecar_enriches_from_content_endpoint);
+    RUN_TEST(test_oauth_slow_down_and_urlencode_and_latin1);
+    RUN_TEST(test_external_cover_url_and_jpeg_decode);
 
     printf("test_yoto_api: %d passed, %d failed\n",
            test_stats().passed, test_stats().failed);

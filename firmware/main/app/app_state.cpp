@@ -25,6 +25,16 @@ static std::unordered_map<std::string, CachedCover *> s_coverCache;
 static std::set<std::string> s_noCoverIds;
 static uint32_t s_lruClock = 1;
 
+struct SavedUiSnapshot {
+    bool valid = false;
+    std::string sort;
+    std::string author;
+    std::string series;
+    std::string source;
+    int32_t page = 0;
+};
+static SavedUiSnapshot s_lastSavedUi;
+
 static std::string nvsGetStr(nvs_handle_t h, const char *key, const char *def = "") {
     size_t len = 0;
     if (nvs_get_str(h, key, nullptr, &len) != ESP_OK || len == 0) return def;
@@ -34,37 +44,46 @@ static std::string nvsGetStr(nvs_handle_t h, const char *key, const char *def = 
     return out;
 }
 
-static void parseRecentHistory(const std::string &raw) {
-    g_app.recentCardIds.clear();
+static void parseIdList(const std::string &raw, std::vector<std::string> &out, int limit) {
+    out.clear();
     size_t start = 0;
-    while (start < raw.size() && (int)g_app.recentCardIds.size() < RECENT_HISTORY_LIMIT) {
+    while (start < raw.size() && (int)out.size() < limit) {
         size_t end = raw.find('\n', start);
         if (end == std::string::npos) end = raw.size();
         std::string id = raw.substr(start, end - start);
         while (!id.empty() && (id.back() == '\r' || id.back() == ' ')) id.pop_back();
-        if (!id.empty() && app_state_recent_rank(id) < 0) {
-            g_app.recentCardIds.push_back(std::move(id));
+        if (!id.empty() && std::find(out.begin(), out.end(), id) == out.end()) {
+            out.push_back(std::move(id));
         }
         start = end + 1;
     }
 }
 
-static void saveRecentHistory() {
+static void saveIdList(const char *key, const std::vector<std::string> &ids) {
     nvs_handle_t h;
     if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
     std::string raw;
-    for (const auto &id : g_app.recentCardIds) {
+    for (const auto &id : ids) {
         raw += id;
         raw += '\n';
     }
-    nvs_set_str(h, "recent", raw.c_str());
+    nvs_set_str(h, key, raw.c_str());
     nvs_commit(h);
     nvs_close(h);
+}
+
+static void parseRecentHistory(const std::string &raw) {
+    parseIdList(raw, g_app.recentCardIds, RECENT_HISTORY_LIMIT);
+}
+
+static void saveRecentHistory() {
+    saveIdList("recent", g_app.recentCardIds);
 }
 
 void app_state_init() {
     if (!s_coverMtx) s_coverMtx = xSemaphoreCreateMutex();
     if (!s_stateMtx) s_stateMtx = xSemaphoreCreateMutex();
+    s_lastSavedUi = SavedUiSnapshot{};
     app_state_load_ui();
 }
 
@@ -85,6 +104,7 @@ void app_state_load_ui() {
     g_app.currentSeries = nvsGetStr(h, "series", "");
     g_app.currentSource = nvsGetStr(h, "source", "");
     parseRecentHistory(nvsGetStr(h, "recent", ""));
+    parseIdList(nvsGetStr(h, "favorites", ""), g_app.favoriteCardIds, FAVORITES_LIMIT);
     int32_t pg = 0;
     if (nvs_get_i32(h, "page", &pg) == ESP_OK && pg >= 0) {
         g_app.restorePage = (int)pg;
@@ -99,7 +119,40 @@ void app_state_load_ui() {
     } else {
         g_app.themeId = 0;
     }
+    uint8_t dth = g_app.themeId;
+    if (nvs_get_u8(h, "day_theme", &dth) == ESP_OK && dth < 6) {
+        g_app.dayThemeId = dth;
+    } else {
+        g_app.dayThemeId = g_app.themeId;
+    }
+    uint8_t btEn = 0;
+    if (nvs_get_u8(h, "bt_en", &btEn) == ESP_OK) {
+        g_app.bedtimeAutoEnabled = (btEn != 0);
+    }
+    uint8_t btStart = 19;
+    if (nvs_get_u8(h, "bt_start", &btStart) == ESP_OK && btStart < 24) {
+        g_app.bedtimeStartHour = btStart;
+    }
+    uint8_t btEnd = 7;
+    if (nvs_get_u8(h, "bt_end", &btEnd) == ESP_OK && btEnd < 24) {
+        g_app.bedtimeEndHour = btEnd;
+    }
+    uint8_t btBl = 35;
+    if (nvs_get_u8(h, "bt_bl", &btBl) == ESP_OK && btBl >= 10 && btBl <= 100) {
+        g_app.bedtimeBrightness = btBl;
+    }
+    uint8_t otaCh = 0;
+    if (nvs_get_u8(h, "ota_ch", &otaCh) == ESP_OK && otaCh <= 1) {
+        g_app.otaChannel = otaCh;
+    }
     nvs_close(h);
+
+    s_lastSavedUi.valid = true;
+    s_lastSavedUi.sort = g_app.currentSort;
+    s_lastSavedUi.author = g_app.currentAuthor;
+    s_lastSavedUi.series = g_app.currentSeries;
+    s_lastSavedUi.source = g_app.currentSource;
+    s_lastSavedUi.page = (int32_t)g_app.restorePage;
 
     // Kid-first landing: if there is play history, open on Recent shelf.
     if (!g_app.recentCardIds.empty()) {
@@ -109,15 +162,37 @@ void app_state_load_ui() {
 }
 
 void app_state_save_ui() {
+    int32_t pg = (int32_t)g_app.currentPage;
+    if (s_lastSavedUi.valid &&
+        s_lastSavedUi.sort == g_app.currentSort &&
+        s_lastSavedUi.author == g_app.currentAuthor &&
+        s_lastSavedUi.series == g_app.currentSeries &&
+        s_lastSavedUi.source == g_app.currentSource &&
+        s_lastSavedUi.page == pg) {
+        return;
+    }
+
     nvs_handle_t h;
     if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_str(h, "sort", g_app.currentSort.c_str());
-    nvs_set_str(h, "author", g_app.currentAuthor.c_str());
-    nvs_set_str(h, "series", g_app.currentSeries.c_str());
-    nvs_set_str(h, "source", g_app.currentSource.c_str());
-    nvs_set_i32(h, "page", (int32_t)g_app.currentPage);
+    if (!s_lastSavedUi.valid || s_lastSavedUi.sort != g_app.currentSort)
+        nvs_set_str(h, "sort", g_app.currentSort.c_str());
+    if (!s_lastSavedUi.valid || s_lastSavedUi.author != g_app.currentAuthor)
+        nvs_set_str(h, "author", g_app.currentAuthor.c_str());
+    if (!s_lastSavedUi.valid || s_lastSavedUi.series != g_app.currentSeries)
+        nvs_set_str(h, "series", g_app.currentSeries.c_str());
+    if (!s_lastSavedUi.valid || s_lastSavedUi.source != g_app.currentSource)
+        nvs_set_str(h, "source", g_app.currentSource.c_str());
+    if (!s_lastSavedUi.valid || s_lastSavedUi.page != pg)
+        nvs_set_i32(h, "page", pg);
     nvs_commit(h);
     nvs_close(h);
+
+    s_lastSavedUi.valid = true;
+    s_lastSavedUi.sort = g_app.currentSort;
+    s_lastSavedUi.author = g_app.currentAuthor;
+    s_lastSavedUi.series = g_app.currentSeries;
+    s_lastSavedUi.source = g_app.currentSource;
+    s_lastSavedUi.page = pg;
 }
 
 void app_state_save_brightness() {
@@ -132,8 +207,79 @@ void app_state_save_theme() {
     nvs_handle_t h;
     if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_u8(h, "theme", g_app.themeId);
+    nvs_set_u8(h, "day_theme", g_app.dayThemeId);
     nvs_commit(h);
     nvs_close(h);
+}
+
+void app_state_save_bedtime() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "bt_en", g_app.bedtimeAutoEnabled ? 1 : 0);
+    nvs_set_u8(h, "bt_start", g_app.bedtimeStartHour);
+    nvs_set_u8(h, "bt_end", g_app.bedtimeEndHour);
+    nvs_set_u8(h, "bt_bl", g_app.bedtimeBrightness);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+bool app_state_is_bedtime_hour(int hour, int startHour, int endHour) {
+    if (hour < 0 || hour >= 24 || startHour < 0 || startHour >= 24 ||
+        endHour < 0 || endHour >= 24) {
+        return false;
+    }
+    if (startHour == endHour) return false;
+    if (startHour < endHour) {
+        return hour >= startHour && hour < endHour;
+    }
+    return hour >= startHour || hour < endHour;
+}
+
+void app_state_save_ota_channel() {
+    nvs_handle_t h;
+    if (nvs_open(kUiNvsNs, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "ota_ch", g_app.otaChannel <= 1 ? g_app.otaChannel : 0);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+const char *app_state_ota_manifest_url() {
+    return (g_app.otaChannel == 1)
+               ? YOTO_OTA_UNSTABLE_MANIFEST_URL
+               : YOTO_OTA_MANIFEST_URL;
+}
+
+int app_state_favorite_rank(const std::string &cardId) {
+    for (int i = 0; i < (int)g_app.favoriteCardIds.size(); i++) {
+        if (g_app.favoriteCardIds[i] == cardId) return i;
+    }
+    return -1;
+}
+
+bool app_state_is_favorite(const std::string &cardId) {
+    return app_state_favorite_rank(cardId) >= 0;
+}
+
+void app_state_save_favorites() {
+    saveIdList("favorites", g_app.favoriteCardIds);
+}
+
+bool app_state_toggle_favorite(const std::string &cardId) {
+    if (cardId.empty()) return false;
+    auto it = std::find(g_app.favoriteCardIds.begin(), g_app.favoriteCardIds.end(), cardId);
+    bool pinned = false;
+    if (it != g_app.favoriteCardIds.end()) {
+        g_app.favoriteCardIds.erase(it);
+        pinned = false;
+    } else {
+        g_app.favoriteCardIds.insert(g_app.favoriteCardIds.begin(), cardId);
+        if ((int)g_app.favoriteCardIds.size() > FAVORITES_LIMIT) {
+            g_app.favoriteCardIds.resize(FAVORITES_LIMIT);
+        }
+        pinned = true;
+    }
+    app_state_save_favorites();
+    return pinned;
 }
 
 int app_state_recent_rank(const std::string &cardId) {
@@ -160,6 +306,13 @@ int app_state_max_page() {
     int total = (int)g_app.visibleCardIdx.size();
     int pages = (total + PAGE_SIZE - 1) / PAGE_SIZE;
     return pages > 0 ? pages : 1;
+}
+
+void app_state_set_current_page(int page) {
+    app_state_lock();
+    int maxP = app_state_max_page();
+    g_app.currentPage = std::max(0, std::min(page, maxP - 1));
+    app_state_unlock();
 }
 
 const CardMeta *app_state_visible_card(int pos) {
@@ -195,6 +348,7 @@ static bool matchesSource(const CardMeta &c) {
     if (src == "purchased") return !app_state_is_creative(c);
     if (src == "podcasts")  return app_state_is_podcast(c);
     if (src == "recent")    return app_state_recent_rank(c.id) >= 0 || !c.lastPlayedAt.empty();
+    if (src == "favorites") return app_state_is_favorite(c.id);
     if (src == "new")       return !c.addedAt.empty();
     return true;
 }
@@ -370,6 +524,15 @@ void app_state_apply_view(int targetPage) {
                 if (ra >= 0 && rb >= 0 && ra != rb) return ra < rb;
                 if (ca.lastPlayedAt != cb.lastPlayedAt) return ca.lastPlayedAt > cb.lastPlayedAt;
                 return app_state_natural_less(app_state_sort_key(ca.title), app_state_sort_key(cb.title));
+            });
+    } else if (g_app.currentSource == "favorites") {
+        std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
+            [](uint16_t a, uint16_t b) {
+                int ra = app_state_favorite_rank(g_app.libraryCards[a].id);
+                int rb = app_state_favorite_rank(g_app.libraryCards[b].id);
+                if (ra != rb) return ra < rb;
+                return app_state_natural_less(app_state_sort_key(g_app.libraryCards[a].title),
+                                              app_state_sort_key(g_app.libraryCards[b].title));
             });
     } else if (g_app.currentSource == "new") {
         std::sort(g_app.visibleCardIdx.begin(), g_app.visibleCardIdx.end(),
@@ -702,6 +865,24 @@ void cover_cache_evict(int keepStart, int keepEnd,
     for (size_t i = 0; i < toEvict && i < candidates.size(); i++) {
         auto it = s_coverCache.find(candidates[i].second);
         if (it == s_coverCache.end()) continue;
+        CachedCover *cv = it->second;
+        s_coverCache.erase(it);
+        if (cv) {
+            if (onBeforeFree) onBeforeFree(&cv->dsc);
+            heap_caps_free(cv->data);
+            delete cv;
+        }
+    }
+    cover_cache_unlock();
+}
+
+void cover_cache_remove(const std::string &id,
+                        const std::function<void(const lv_image_dsc_t *)> &onBeforeFree) {
+    if (id.empty()) return;
+    cover_cache_lock();
+    s_noCoverIds.erase(id);
+    auto it = s_coverCache.find(id);
+    if (it != s_coverCache.end()) {
         CachedCover *cv = it->second;
         s_coverCache.erase(it);
         if (cv) {

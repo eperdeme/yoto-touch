@@ -23,6 +23,7 @@ lv_indev_t *s_indev = nullptr;
 std::atomic<uint32_t> s_brightness{0};
 std::atomic<uint64_t> s_lastActivityMs{1000};
 std::atomic<bool> s_screenOff{false};
+std::atomic<bool> s_displaySleeping{false};
 bool s_swallowUntilRelease = false;
 
 bool s_touchDown = false;
@@ -62,6 +63,7 @@ void host_touch_read(lv_indev_t *, lv_indev_data_t *data) {
 void host_board_init() {
     s_brightness.store(0);
     s_screenOff.store(false);
+    s_displaySleeping.store(false);
     s_swallowUntilRelease = false;
     s_touchDown = false;
     s_lastActivityMs.store(host_clock_ms());
@@ -139,6 +141,10 @@ const uint16_t *host_fb_data() {
     return s_fb;
 }
 
+bool host_display_is_sleeping() {
+    return s_displaySleeping.load();
+}
+
 bool host_save_ppm(const std::string &path) {
     FILE *f = fopen(path.c_str(), "wb");
     if (!f) return false;
@@ -172,6 +178,11 @@ esp_err_t board_display_init(void) {
     lv_display_set_buffers(s_disp, s_fb, nullptr, sizeof(s_fb), LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(s_disp, host_disp_flush);
     lvgl_port_unlock();
+    return ESP_OK;
+}
+
+esp_err_t board_display_set_sleep(bool sleep) {
+    s_displaySleeping.store(sleep);
     return ESP_OK;
 }
 

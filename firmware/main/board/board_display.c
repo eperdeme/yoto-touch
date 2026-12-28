@@ -22,6 +22,7 @@ static esp_lcd_dsi_bus_handle_t s_dsi_bus = NULL;
 static esp_lcd_panel_io_handle_t s_dbi_io = NULL;
 static lv_display_t *s_disp = NULL;
 static uint32_t s_brightness = 0;
+static bool s_sleeping = false;
 
 static esp_err_t blight_init(void) {
     const gpio_config_t gpio_cfg = {
@@ -68,6 +69,17 @@ esp_err_t board_backlight_set(uint32_t brightness) {
 
 uint32_t board_backlight_get(void) {
     return s_brightness;
+}
+
+esp_err_t board_display_set_sleep(bool sleep) {
+    if (!s_panel || sleep == s_sleeping) return ESP_OK;
+    esp_err_t err = esp_lcd_panel_disp_on_off(s_panel, !sleep);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "panel sleep(%d) failed: %s", sleep ? 1 : 0, esp_err_to_name(err));
+        return err;
+    }
+    s_sleeping = sleep;
+    return ESP_OK;
 }
 
 static esp_err_t panel_init(void) {

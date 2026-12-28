@@ -418,12 +418,14 @@ static bool test_auth_qr_and_wake_touch_swallow() {
     host_step_ms(60);
     TEST_ASSERT_EQ(board_backlight_get(), 0u);
     TEST_ASSERT(board_screen_is_off());
+    TEST_ASSERT(host_display_is_sleeping());
 
     // Tap directly over tile 0 while screen is off:
     // screen MUST wake up, AND tile 0 detail view MUST NOT open!
     host_touch_tap(186, 173);
     host_step_ms(260);
     TEST_ASSERT(!board_screen_is_off());
+    TEST_ASSERT(!host_display_is_sleeping());
     TEST_ASSERT(board_backlight_get() > 0);
     TEST_ASSERT(!ui_detail_is_open_for(app_state_visible_card(0)->id));
     return true;
@@ -644,9 +646,136 @@ static bool test_series_authors_home_cover_loading() {
     return true;
 }
 
+static bool test_favorites_chapters_bedtime_dev_guard_and_delayed_ota_confirm() {
+    // 1. Delayed OTA confirmation was verified at boot before idle tests ran;
+    //    ensure it is confirmed now.
+    TEST_ASSERT_EQ(host_ota_confirm_count(), 1);
+
+    // 2. Favorite toggle inside Card Detail
+    lvgl_port_lock(0);
+    ui_grid_show_tab(1);
+    ui_grid_go_to_page(0, -1);
+    lvgl_port_unlock();
+    host_step_ms(60);
+    const CardMeta *first = app_state_visible_card(0);
+    TEST_ASSERT(first != nullptr);
+    std::string favId = first->id;
+
+    host_touch_tap(186, 173);  // Open tile 0 detail
+    pumpWithNet(200);
+    TEST_ASSERT(ui_detail_is_open_for(favId));
+    host_touch_tap(256, 47);   // Tap Favourite button
+    host_step_ms(80);
+    TEST_ASSERT(app_state_is_favorite(favId));
+    host_touch_tap(92, 47);    // Back button
+    host_step_ms(80);
+
+    // Clean up favorite filter state
+    lvgl_port_lock(0);
+    g_app.currentSource = "favorites";
+    ui_grid_apply_view(0);
+    lvgl_port_unlock();
+    host_step_ms(60);
+    TEST_ASSERT_EQ(g_app.visibleCardIdx.size(), 1u);
+    TEST_ASSERT_STR_EQ(app_state_visible_card(0)->id, favId);
+
+    // 3. Chapter skip bar inside Now Playing modal
+    g_app.nowPlayingId = "card-01";
+    g_app.nowPlayingTitle = "The Gruffalo";
+    g_app.nowPlayingChapterKey = "01";
+    g_app.isPlaying = true;
+    lvgl_port_lock(0);
+    ui_grid_update_now_playing();
+    lvgl_port_unlock();
+    host_http_clear_calls();
+    host_touch_tap(732, 562);  // Open Now Playing modal
+    host_step_ms(120);
+    host_touch_tap(894, 424);  // Next Chapter button (01 -> 02)
+    pumpWithNet(200);
+    TEST_ASSERT_STR_EQ(g_app.nowPlayingChapterKey, "02");
+    host_touch_tap(414, 424);  // Prev Chapter button (02 -> 01)
+    pumpWithNet(200);
+    TEST_ASSERT_STR_EQ(g_app.nowPlayingChapterKey, "01");
+    host_touch_tap(40, 300);   // Dismiss modal
+    host_step_ms(80);
+
+    // 4. Auto Bedtime override switches to Bedtime theme and restores day theme
+    lvgl_port_lock(0);
+    g_app.dayThemeId = theme::kThemeMidnight;
+    g_app.themeId = theme::kThemeMidnight;
+    g_app.bedtimeAutoEnabled = true;
+    g_app.bedtimeStartHour = 19;
+    g_app.bedtimeEndHour = 7;
+    theme::set_theme(theme::kThemeMidnight);
+    ui_eval_bedtime_for_hour(21);
+    lvgl_port_unlock();
+    host_step_ms(80);
+    TEST_ASSERT(ui_is_bedtime_override_active());
+    TEST_ASSERT_EQ(theme::current_id(), (int)theme::kThemeBedtime);
+
+    lvgl_port_lock(0);
+    ui_eval_bedtime_for_hour(10);
+    lvgl_port_unlock();
+    host_step_ms(80);
+    TEST_ASSERT(!ui_is_bedtime_override_active());
+    TEST_ASSERT_EQ(theme::current_id(), (int)theme::kThemeMidnight);
+
+    // 5. Dev modal two-tap confirmation guard on Sign Out
+    host_http_clear_calls();
+    for (int i = 0; i < 5; i++) host_touch_tap(976, 30);
+    host_step_ms(100);
+    host_touch_tap(246, 374);  // First tap arms only (does NOT clear tokens!)
+    host_step_ms(120);
+    TEST_ASSERT(yotoAuthReady());
+    host_touch_tap(240, 506);  // Close resets armed state
+    host_step_ms(100);
+    TEST_ASSERT(yotoAuthReady());
+
+    // 6. OTA channel switch to Unstable
+    bool sawUnstable = false;
+    host_http_set_handler([&](const HttpCall &c) -> HttpResponse {
+        if (c.url.find("unstable/manifest.json") != std::string::npos) {
+            sawUnstable = true;
+            return {200, "{\"version\":\"9.9.9-dev+abc1234\",\"builds\":[{\"chipFamily\":\"ESP32-P4\","
+                         "\"parts\":[{\"path\":\"firmware/yoto_touch.bin?v=deadbeef\",\"offset\":131072}]}]}"};
+        }
+        if (c.url.find("stable/manifest.json") != std::string::npos) {
+            return {200, "{\"version\":\"" YOTO_TOUCH_VERSION "\",\"builds\":[{\"chipFamily\":\"ESP32-P4\","
+                         "\"parts\":[{\"path\":\"firmware/yoto_touch.bin?v=deadbeef\",\"offset\":131072}]}]}"};
+        }
+        return {404, ""};
+    });
+    for (int i = 0; i < 5; i++) host_touch_tap(976, 30);
+    host_step_ms(100);
+    host_touch_tap(246, 322);  // Check for Updates
+    pumpWithNet(150);
+    host_touch_tap(752, 174);  // Unstable channel toggle
+    for (int i = 0; i < 40 && !sawUnstable; i++) pumpWithNet(40);
+    TEST_ASSERT(sawUnstable);
+    TEST_ASSERT_EQ((int)g_app.otaChannel, 1);
+    host_touch_tap(290, 418);  // Close OTA modal
+    host_step_ms(80);
+
+    // Restore defaults
+    g_app.otaChannel = 0;
+    app_state_save_ota_channel();
+    g_app.bedtimeAutoEnabled = false;
+    app_state_toggle_favorite(favId);
+    g_app.currentSource.clear();
+    fixtures::installDefaultHttpMocks();
+    host_ota_reset();
+    return true;
+}
+
 int main() {
     if (!setupUiWithFixtures()) {
         fprintf(stderr, "Failed to setup UI test environment\n");
+        return 1;
+    }
+
+    // Verify OTA rollback is NOT confirmed immediately at boot (< OTA_CONFIRM_DELAY_MS).
+    if (host_ota_confirm_count() != 0) {
+        fprintf(stderr, "FAIL: OTA confirmed prematurely at boot\n");
         return 1;
     }
 
@@ -655,6 +784,7 @@ int main() {
     RUN_TEST(test_player_browse_and_dev_modals);
     RUN_TEST(test_series_authors_home_cover_loading);
     RUN_TEST(test_auth_qr_and_wake_touch_swallow);
+    RUN_TEST(test_favorites_chapters_bedtime_dev_guard_and_delayed_ota_confirm);
     RUN_TEST(test_ota_update_modal);
 
     printf("test_ui: %d passed, %d failed\n",

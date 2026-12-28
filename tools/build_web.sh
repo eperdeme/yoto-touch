@@ -83,9 +83,14 @@ def sha16(p: pathlib.Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
+def sha64(p: pathlib.Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
 def write_manifest(base_dir: pathlib.Path, name: str, version: str) -> pathlib.Path:
     def part(rel: str, offset: int) -> dict:
-        return {'path': f'{rel}?v={sha16(base_dir / rel)}', 'offset': offset}
+        full_sha = sha64(base_dir / rel)
+        return {'path': f'{rel}?v={full_sha[:16]}', 'offset': offset, 'sha256': full_sha}
 
     manifest = {
         'name': name,

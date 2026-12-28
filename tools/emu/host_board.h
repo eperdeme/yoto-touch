@@ -27,3 +27,6 @@ void host_touch_swipe(int x0, int y0, int x1, int y1, uint32_t duration_ms = 220
 // Raw 1024x600 RGB565 framebuffer access and PPM writer.
 const uint16_t *host_fb_data();
 bool host_save_ppm(const std::string &path);
+
+// Virtual panel sleep state.
+bool host_display_is_sleeping();

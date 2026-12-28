@@ -43,8 +43,14 @@ static lv_obj_t *s_npVolLbl = nullptr;
 static lv_obj_t *s_npVolSlider = nullptr;
 static lv_obj_t *s_npPlayPauseBtn = nullptr;
 static lv_obj_t *s_npPlayPauseLbl = nullptr;
+static lv_obj_t *s_npChapterRow = nullptr;
+static lv_obj_t *s_npChPrevBtn = nullptr;
+static lv_obj_t *s_npChNextBtn = nullptr;
+static lv_obj_t *s_npChLbl = nullptr;
 static lv_obj_t *s_npDevRow = nullptr;
 static std::vector<YotoDevice> s_cachedDevices;
+static std::vector<YotoChapter> s_npChapters;
+static std::string s_npChaptersCardId;
 
 static void dismissNpModal() {
     if (s_npBackdrop) {
@@ -63,7 +69,13 @@ static void dismissNpModal() {
     s_npVolSlider = nullptr;
     s_npPlayPauseBtn = nullptr;
     s_npPlayPauseLbl = nullptr;
+    s_npChapterRow = nullptr;
+    s_npChPrevBtn = nullptr;
+    s_npChNextBtn = nullptr;
+    s_npChLbl = nullptr;
     s_npDevRow = nullptr;
+    s_npChapters.clear();
+    s_npChaptersCardId.clear();
 }
 
 void ui_modals_detach_cover_dsc(const lv_image_dsc_t *dsc) {
@@ -79,6 +91,51 @@ void ui_modals_on_covers_ready() {
     if (s_npModal && !g_app.nowPlayingId.empty() && s_npCoverImg &&
         lv_image_get_src(s_npCoverImg) == nullptr && cover_cache_has(g_app.nowPlayingId)) {
         updateNpCardDetails();
+    }
+}
+
+static int currentNpChapterIndex() {
+    if (s_npChapters.empty()) return 0;
+    if (!g_app.nowPlayingChapterKey.empty()) {
+        for (int i = 0; i < (int)s_npChapters.size(); i++) {
+            if (s_npChapters[i].key == g_app.nowPlayingChapterKey) return i;
+        }
+    }
+    return 0;
+}
+
+static void updateNpChapterBar() {
+    if (!s_npChapterRow) return;
+    if (g_app.nowPlayingId.empty()) {
+        s_npChapters.clear();
+        s_npChaptersCardId.clear();
+        lv_obj_set_hidden(s_npChapterRow, true);
+        return;
+    }
+    if (s_npChaptersCardId != g_app.nowPlayingId) {
+        s_npChaptersCardId = g_app.nowPlayingId;
+        yotoParseCachedCardChapters(g_app.nowPlayingId, s_npChapters);
+    }
+    if (s_npChapters.size() <= 1) {
+        lv_obj_set_hidden(s_npChapterRow, true);
+        return;
+    }
+    lv_obj_set_hidden(s_npChapterRow, false);
+    int idx = currentNpChapterIndex();
+    bool hasPrev = idx > 0;
+    bool hasNext = idx + 1 < (int)s_npChapters.size();
+    if (s_npChPrevBtn) {
+        lv_obj_set_clickable(s_npChPrevBtn, hasPrev);
+        lv_obj_set_style_opa(s_npChPrevBtn, hasPrev ? LV_OPA_COVER : LV_OPA_40, 0);
+    }
+    if (s_npChNextBtn) {
+        lv_obj_set_clickable(s_npChNextBtn, hasNext);
+        lv_obj_set_style_opa(s_npChNextBtn, hasNext ? LV_OPA_COVER : LV_OPA_40, 0);
+    }
+    if (s_npChLbl) {
+        lv_label_set_text_fmt(s_npChLbl, "Ch %d/%u: %s",
+                              idx + 1, (unsigned)s_npChapters.size(),
+                              s_npChapters[idx].title.c_str());
     }
 }
 
@@ -142,6 +199,7 @@ static void updateNpCardDetails() {
         else if (!g_app.deviceOnline) sub += " (Standby)";
         lv_label_set_text(s_npSubLbl, sub.c_str());
     }
+    updateNpChapterBar();
 }
 
 static void updateNpVolumeWidgets() {
@@ -211,11 +269,11 @@ static void rebuildDevicePills() {
         lv_obj_add_event_cb(b, [](lv_event_t *e) {
             size_t idx = (size_t)(intptr_t)lv_obj_get_user_data((lv_obj_t *)lv_event_get_target(e));
             if (idx < s_cachedDevices.size()) {
-                yotoSetDevice(s_cachedDevices[idx].deviceId, s_cachedDevices[idx].name);
+                yotoSelectDeviceInMemory(s_cachedDevices[idx].deviceId, s_cachedDevices[idx].name);
                 rebuildDevicePills();
                 updateNpCardDetails();
                 ui_grid_update_now_playing();
-                net_fetch_device_state();
+                net_set_device(s_cachedDevices[idx].deviceId, s_cachedDevices[idx].name);
             }
         }, LV_EVENT_CLICKED, nullptr);
     }
@@ -463,6 +521,68 @@ void ui_modals_open_player() {
         net_set_volume(g_app.volume);
     }, LV_EVENT_CLICKED, nullptr);
 
+    // Chapter skip row (y = 322, between volume and player selector)
+    s_npChapterRow = lv_obj_create(s_npModal);
+    lv_obj_set_size(s_npChapterRow, 540, 48);
+    lv_obj_set_pos(s_npChapterRow, 284, 322);
+    lv_obj_set_style_bg_color(s_npChapterRow, lv_color_hex(p.bgCard), 0);
+    lv_obj_set_style_bg_opa(s_npChapterRow, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_npChapterRow, 1, 0);
+    lv_obj_set_style_border_color(s_npChapterRow, lv_color_hex(p.borderMuted), 0);
+    lv_obj_set_style_radius(s_npChapterRow, 24, 0);
+    lv_obj_set_style_pad_all(s_npChapterRow, 2, 0);
+    lv_obj_set_scrollable(s_npChapterRow, false);
+    lv_obj_set_hidden(s_npChapterRow, true);
+
+    s_npChPrevBtn = lv_button_create(s_npChapterRow);
+    lv_obj_set_size(s_npChPrevBtn, 56, 42);
+    lv_obj_align(s_npChPrevBtn, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_npChPrevBtn, lv_color_hex(p.bgElevated), 0);
+    lv_obj_set_style_radius(s_npChPrevBtn, 21, 0);
+    lv_obj_set_style_shadow_width(s_npChPrevBtn, 0, 0);
+    lv_obj_t *cpl = lv_label_create(s_npChPrevBtn);
+    lv_label_set_text(cpl, LV_SYMBOL_PREV);
+    lv_obj_set_style_text_font(cpl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(cpl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_center(cpl);
+    lv_obj_add_event_cb(s_npChPrevBtn, [](lv_event_t *) {
+        if (s_npChapters.size() <= 1 || g_app.nowPlayingId.empty()) return;
+        int idx = currentNpChapterIndex();
+        if (idx <= 0) return;
+        idx--;
+        ui_play_card_now(g_app.nowPlayingId, s_npChapters[idx].key);
+        updateNpChapterBar();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    s_npChLbl = lv_label_create(s_npChapterRow);
+    lv_label_set_text(s_npChLbl, "");
+    lv_label_set_long_mode(s_npChLbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(s_npChLbl, 404);
+    lv_obj_set_style_text_align(s_npChLbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_npChLbl, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_npChLbl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_center(s_npChLbl);
+
+    s_npChNextBtn = lv_button_create(s_npChapterRow);
+    lv_obj_set_size(s_npChNextBtn, 56, 42);
+    lv_obj_align(s_npChNextBtn, LV_ALIGN_RIGHT_MID, 0, 0);
+    lv_obj_set_style_bg_color(s_npChNextBtn, lv_color_hex(p.bgElevated), 0);
+    lv_obj_set_style_radius(s_npChNextBtn, 21, 0);
+    lv_obj_set_style_shadow_width(s_npChNextBtn, 0, 0);
+    lv_obj_t *cnl = lv_label_create(s_npChNextBtn);
+    lv_label_set_text(cnl, LV_SYMBOL_NEXT);
+    lv_obj_set_style_text_font(cnl, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(cnl, lv_color_hex(p.textPrimary), 0);
+    lv_obj_center(cnl);
+    lv_obj_add_event_cb(s_npChNextBtn, [](lv_event_t *) {
+        if (s_npChapters.size() <= 1 || g_app.nowPlayingId.empty()) return;
+        int idx = currentNpChapterIndex();
+        if (idx + 1 >= (int)s_npChapters.size()) return;
+        idx++;
+        ui_play_card_now(g_app.nowPlayingId, s_npChapters[idx].key);
+        updateNpChapterBar();
+    }, LV_EVENT_CLICKED, nullptr);
+
     // Player selector row (y = 392)
     s_npDevRow = lv_obj_create(s_npModal);
     lv_obj_set_size(s_npDevRow, 540, 48);
@@ -503,6 +623,10 @@ static lv_obj_t *s_setThemeChecks[theme::kThemeCount] = {};
 static lv_obj_t *s_setBlHdr = nullptr;
 static lv_obj_t *s_setBlLbl = nullptr;
 static lv_obj_t *s_setBlSlider = nullptr;
+static lv_obj_t *s_setBedtimeBtn = nullptr;
+static lv_obj_t *s_setBedtimeLbl = nullptr;
+static lv_obj_t *s_setBedtimeSchedBtn = nullptr;
+static lv_obj_t *s_setBedtimeSchedLbl = nullptr;
 static lv_obj_t *s_setRefreshBtn = nullptr;
 static lv_obj_t *s_setPlayerBtn = nullptr;
 static lv_obj_t *s_setPlayerLbl = nullptr;
@@ -524,9 +648,38 @@ static void dismissSettingsModal() {
     s_setBlHdr = nullptr;
     s_setBlLbl = nullptr;
     s_setBlSlider = nullptr;
+    s_setBedtimeBtn = nullptr;
+    s_setBedtimeLbl = nullptr;
+    s_setBedtimeSchedBtn = nullptr;
+    s_setBedtimeSchedLbl = nullptr;
     s_setRefreshBtn = nullptr;
     s_setPlayerBtn = nullptr;
     s_setPlayerLbl = nullptr;
+}
+
+static void refreshSettingsBedtimeWidgets() {
+    const auto &p = theme::current();
+    if (s_setBedtimeBtn && s_setBedtimeLbl) {
+        lv_label_set_text(s_setBedtimeLbl,
+                          g_app.bedtimeAutoEnabled ? "Auto Bedtime: ON" : "Auto Bedtime: OFF");
+        lv_obj_set_style_bg_color(
+            s_setBedtimeBtn,
+            lv_color_hex(g_app.bedtimeAutoEnabled ? theme::kAccentAmber : p.bgElevated), 0);
+        lv_obj_set_style_border_color(
+            s_setBedtimeBtn,
+            lv_color_hex(g_app.bedtimeAutoEnabled ? theme::kAccentAmber : p.borderMuted), 0);
+        lv_obj_set_style_text_color(
+            s_setBedtimeLbl,
+            g_app.bedtimeAutoEnabled ? lv_color_white() : lv_color_hex(p.textPrimary), 0);
+    }
+    if (s_setBedtimeSchedBtn && s_setBedtimeSchedLbl) {
+        lv_label_set_text_fmt(s_setBedtimeSchedLbl, "Window: %02u:00 - %02u:00",
+                              (unsigned)g_app.bedtimeStartHour,
+                              (unsigned)g_app.bedtimeEndHour);
+        lv_obj_set_style_bg_color(s_setBedtimeSchedBtn, lv_color_hex(p.bgElevated), 0);
+        lv_obj_set_style_border_color(s_setBedtimeSchedBtn, lv_color_hex(p.borderMuted), 0);
+        lv_obj_set_style_text_color(s_setBedtimeSchedLbl, lv_color_hex(p.textPrimary), 0);
+    }
 }
 
 static void refreshSettingsModalTheme() {
@@ -555,6 +708,7 @@ static void refreshSettingsModalTheme() {
         lv_obj_set_style_border_color(s_setPlayerBtn, lv_color_hex(p.borderMuted), 0);
     }
     if (s_setPlayerLbl) lv_obj_set_style_text_color(s_setPlayerLbl, lv_color_hex(p.textPrimary), 0);
+    refreshSettingsBedtimeWidgets();
 
     for (int i = 0; i < theme::kThemeCount; i++) {
         const auto &pal = theme::palette(i);
@@ -675,6 +829,9 @@ void ui_modals_open_settings() {
             int idx = (int)(intptr_t)lv_obj_get_user_data((lv_obj_t *)lv_event_get_target(e));
             if (idx < 0 || idx >= theme::kThemeCount) return;
             g_app.themeId = (uint8_t)idx;
+            if (!ui_is_bedtime_override_active()) {
+                g_app.dayThemeId = (uint8_t)idx;
+            }
             theme::set_theme(idx);
             app_state_save_theme();
             ui_grid_apply_theme();
@@ -690,17 +847,17 @@ void ui_modals_open_settings() {
     lv_label_set_text(s_setBlHdr, "Screen Brightness");
     lv_obj_set_style_text_font(s_setBlHdr, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_setBlHdr, lv_color_hex(p.textPrimary), 0);
-    lv_obj_set_pos(s_setBlHdr, 0, 274);
+    lv_obj_set_pos(s_setBlHdr, 0, 264);
 
     s_setBlLbl = lv_label_create(s_setModal);
     lv_label_set_text_fmt(s_setBlLbl, "%d%%", (int)g_app.brightness);
     lv_obj_set_style_text_font(s_setBlLbl, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(s_setBlLbl, lv_color_hex(p.accentPrimary), 0);
-    lv_obj_align(s_setBlLbl, LV_ALIGN_TOP_RIGHT, 0, 272);
+    lv_obj_align(s_setBlLbl, LV_ALIGN_TOP_RIGHT, 0, 262);
 
     s_setBlSlider = lv_slider_create(s_setModal);
     lv_obj_set_size(s_setBlSlider, 704, 22);
-    lv_obj_set_pos(s_setBlSlider, 0, 310);
+    lv_obj_set_pos(s_setBlSlider, 0, 294);
     lv_slider_set_range(s_setBlSlider, 10, 100);
     lv_slider_set_value(s_setBlSlider, g_app.brightness, LV_ANIM_OFF);
     lv_obj_set_style_pad_all(s_setBlSlider, 8, LV_PART_KNOB);
@@ -714,11 +871,57 @@ void ui_modals_open_settings() {
         app_state_save_brightness();
     }, LV_EVENT_RELEASED, nullptr);
 
+    // Auto Bedtime schedule controls
+    s_setBedtimeBtn = lv_button_create(s_setModal);
+    lv_obj_set_size(s_setBedtimeBtn, 340, 40);
+    lv_obj_set_pos(s_setBedtimeBtn, 0, 330);
+    lv_obj_set_style_radius(s_setBedtimeBtn, 20, 0);
+    lv_obj_set_style_border_width(s_setBedtimeBtn, 1, 0);
+    lv_obj_set_style_shadow_width(s_setBedtimeBtn, 0, 0);
+    s_setBedtimeLbl = lv_label_create(s_setBedtimeBtn);
+    lv_obj_set_style_text_font(s_setBedtimeLbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_setBedtimeLbl);
+    lv_obj_add_event_cb(s_setBedtimeBtn, [](lv_event_t *) {
+        g_app.bedtimeAutoEnabled = !g_app.bedtimeAutoEnabled;
+        app_state_save_bedtime();
+        if (!g_app.bedtimeAutoEnabled) {
+            ui_eval_bedtime_for_hour(-1);
+        }
+        refreshSettingsModalTheme();
+    }, LV_EVENT_CLICKED, nullptr);
+
+    s_setBedtimeSchedBtn = lv_button_create(s_setModal);
+    lv_obj_set_size(s_setBedtimeSchedBtn, 340, 40);
+    lv_obj_set_pos(s_setBedtimeSchedBtn, 364, 330);
+    lv_obj_set_style_radius(s_setBedtimeSchedBtn, 20, 0);
+    lv_obj_set_style_border_width(s_setBedtimeSchedBtn, 1, 0);
+    lv_obj_set_style_shadow_width(s_setBedtimeSchedBtn, 0, 0);
+    s_setBedtimeSchedLbl = lv_label_create(s_setBedtimeSchedBtn);
+    lv_obj_set_style_text_font(s_setBedtimeSchedLbl, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_setBedtimeSchedLbl);
+    lv_obj_add_event_cb(s_setBedtimeSchedBtn, [](lv_event_t *) {
+        static const uint8_t kPresets[][2] = {
+            {18, 7}, {19, 7}, {20, 7}, {20, 8}, {21, 7}
+        };
+        int curIdx = 0;
+        for (int i = 0; i < 5; i++) {
+            if (g_app.bedtimeStartHour == kPresets[i][0] && g_app.bedtimeEndHour == kPresets[i][1]) {
+                curIdx = i;
+                break;
+            }
+        }
+        int nextIdx = (curIdx + 1) % 5;
+        g_app.bedtimeStartHour = kPresets[nextIdx][0];
+        g_app.bedtimeEndHour   = kPresets[nextIdx][1];
+        app_state_save_bedtime();
+        refreshSettingsBedtimeWidgets();
+    }, LV_EVENT_CLICKED, nullptr);
+
     // Kid-safe action row
     s_setRefreshBtn = lv_button_create(s_setModal);
-    lv_obj_set_size(s_setRefreshBtn, 340, 54);
-    lv_obj_set_pos(s_setRefreshBtn, 0, 376);
-    lv_obj_set_style_radius(s_setRefreshBtn, 27, 0);
+    lv_obj_set_size(s_setRefreshBtn, 340, 50);
+    lv_obj_set_pos(s_setRefreshBtn, 0, 386);
+    lv_obj_set_style_radius(s_setRefreshBtn, 25, 0);
     lv_obj_set_style_shadow_width(s_setRefreshBtn, 0, 0);
     lv_obj_add_event_cb(s_setRefreshBtn, [](lv_event_t *) {
         net_fetch_manifest();
@@ -732,9 +935,9 @@ void ui_modals_open_settings() {
     lv_obj_center(rl);
 
     s_setPlayerBtn = lv_button_create(s_setModal);
-    lv_obj_set_size(s_setPlayerBtn, 340, 54);
-    lv_obj_set_pos(s_setPlayerBtn, 364, 376);
-    lv_obj_set_style_radius(s_setPlayerBtn, 27, 0);
+    lv_obj_set_size(s_setPlayerBtn, 340, 50);
+    lv_obj_set_pos(s_setPlayerBtn, 364, 386);
+    lv_obj_set_style_radius(s_setPlayerBtn, 25, 0);
     lv_obj_set_style_border_width(s_setPlayerBtn, 1, 0);
     lv_obj_set_style_shadow_width(s_setPlayerBtn, 0, 0);
     lv_obj_add_event_cb(s_setPlayerBtn, [](lv_event_t *) {
@@ -758,6 +961,10 @@ static lv_obj_t *s_devModal = nullptr;
 static lv_obj_t *s_devLog = nullptr;
 static lv_obj_t *s_devBlLbl = nullptr;
 static lv_obj_t *s_devBlSlider = nullptr;
+static lv_obj_t *s_devSignOutLbl = nullptr;
+static lv_obj_t *s_devWipeLbl = nullptr;
+static uint32_t s_devSignOutArmTick = 0;
+static uint32_t s_devWipeArmTick = 0;
 
 static void dismissDevModal() {
     if (s_devBackdrop) {
@@ -768,6 +975,10 @@ static void dismissDevModal() {
     s_devLog = nullptr;
     s_devBlLbl = nullptr;
     s_devBlSlider = nullptr;
+    s_devSignOutLbl = nullptr;
+    s_devWipeLbl = nullptr;
+    s_devSignOutArmTick = 0;
+    s_devWipeArmTick = 0;
 }
 
 static void populateDevTelemetry() {
@@ -904,7 +1115,7 @@ void ui_modals_open_dev() {
         app_state_save_brightness();
     }, LV_EVENT_RELEASED, nullptr);
 
-    auto mkActionBtn = [&](const char *txt, int y, int h, lv_event_cb_t cb, uint32_t col, uint32_t txtCol) {
+    auto mkActionBtn = [&](const char *txt, int y, int h, lv_event_cb_t cb, uint32_t col, uint32_t txtCol) -> lv_obj_t * {
         lv_obj_t *b = lv_button_create(s_devModal);
         lv_obj_set_size(b, 280, h);
         lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
@@ -917,6 +1128,7 @@ void ui_modals_open_dev() {
         lv_obj_set_style_text_color(l, lv_color_hex(txtCol), 0);
         lv_obj_center(l);
         lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+        return l;
     };
 
     mkActionBtn("Refresh Library", 132, 44, [](lv_event_t *) {
@@ -934,15 +1146,32 @@ void ui_modals_open_dev() {
         ui_modals_open_ota();
     }, theme::kAccentGreen, 0xFFFFFFu);
 
-    mkActionBtn("Sign Out (Re-pair)", 288, 44, [](lv_event_t *) {
-        dismissDevModal();
-        net_sign_out();
+    s_devSignOutLbl = mkActionBtn("Sign Out (Re-pair)", 288, 44, [](lv_event_t *) {
+        uint32_t now = lv_tick_get();
+        if (s_devSignOutArmTick != 0 && (now - s_devSignOutArmTick) <= 4000u) {
+            dismissDevModal();
+            net_sign_out();
+            return;
+        }
+        s_devSignOutArmTick = now ? now : 1u;
+        s_devWipeArmTick = 0;
+        if (s_devSignOutLbl) lv_label_set_text(s_devSignOutLbl, "Tap again to Sign Out");
+        if (s_devWipeLbl) lv_label_set_text(s_devWipeLbl, "Wipe SD Cache & Reboot");
     }, theme::kAccentAmber, 0xFFFFFFu);
 
-    mkActionBtn("Wipe SD Cache & Reboot", 340, 44, [](lv_event_t *) {
-        cover_cache_clear(ui_grid_detach_cover_dsc);
-        sdcache::purge();
-        esp_restart();
+    s_devWipeLbl = mkActionBtn("Wipe SD Cache & Reboot", 340, 44, [](lv_event_t *) {
+        uint32_t now = lv_tick_get();
+        if (s_devWipeArmTick != 0 && (now - s_devWipeArmTick) <= 4000u) {
+            dismissDevModal();
+            cover_cache_clear(ui_grid_detach_cover_dsc);
+            sdcache::purge();
+            esp_restart();
+            return;
+        }
+        s_devWipeArmTick = now ? now : 1u;
+        s_devSignOutArmTick = 0;
+        if (s_devWipeLbl) lv_label_set_text(s_devWipeLbl, "Tap again to Wipe & Reboot");
+        if (s_devSignOutLbl) lv_label_set_text(s_devSignOutLbl, "Sign Out (Re-pair)");
     }, theme::kAccentRed, 0xFFFFFFu);
 
     mkActionBtn("Close", 418, 48, [](lv_event_t *) { dismissDevModal(); }, p.bgElevated, p.textPrimary);
@@ -979,6 +1208,11 @@ static lv_obj_t *s_otaWarnLbl = nullptr;
 static lv_obj_t *s_otaPrimaryBtn = nullptr;
 static lv_obj_t *s_otaPrimaryLbl = nullptr;
 static lv_obj_t *s_otaCloseBtn = nullptr;
+static lv_obj_t *s_otaChanRow = nullptr;
+static lv_obj_t *s_otaChanStableBtn = nullptr;
+static lv_obj_t *s_otaChanStableLbl = nullptr;
+static lv_obj_t *s_otaChanUnstableBtn = nullptr;
+static lv_obj_t *s_otaChanUnstableLbl = nullptr;
 static NetOtaStatus s_otaModalState;
 
 static bool isOtaBusyState(OtaState st) {
@@ -998,6 +1232,35 @@ static void dismissOtaModal() {
     s_otaPrimaryBtn = nullptr;
     s_otaPrimaryLbl = nullptr;
     s_otaCloseBtn = nullptr;
+    s_otaChanRow = nullptr;
+    s_otaChanStableBtn = nullptr;
+    s_otaChanStableLbl = nullptr;
+    s_otaChanUnstableBtn = nullptr;
+    s_otaChanUnstableLbl = nullptr;
+}
+
+static void updateOtaChannelWidgets(bool busy) {
+    const auto &p = theme::current();
+    bool unstable = (g_app.otaChannel == 1);
+    if (s_otaChanRow) {
+        lv_obj_set_hidden(s_otaChanRow, busy);
+    }
+    if (s_otaChanStableBtn && s_otaChanStableLbl) {
+        lv_obj_set_style_bg_color(
+            s_otaChanStableBtn, lv_color_hex(!unstable ? p.accentPrimary : p.bgElevated), 0);
+        lv_obj_set_style_bg_opa(
+            s_otaChanStableBtn, !unstable ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(
+            s_otaChanStableLbl, !unstable ? lv_color_white() : lv_color_hex(p.textMuted), 0);
+    }
+    if (s_otaChanUnstableBtn && s_otaChanUnstableLbl) {
+        lv_obj_set_style_bg_color(
+            s_otaChanUnstableBtn, lv_color_hex(unstable ? theme::kAccentAmber : p.bgElevated), 0);
+        lv_obj_set_style_bg_opa(
+            s_otaChanUnstableBtn, unstable ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(
+            s_otaChanUnstableLbl, unstable ? lv_color_white() : lv_color_hex(p.textMuted), 0);
+    }
 }
 
 static void renderOtaModalState() {
@@ -1050,6 +1313,7 @@ static void renderOtaModalState() {
     if (s_otaCloseBtn) {
         lv_obj_set_hidden(s_otaCloseBtn, busy);
     }
+    updateOtaChannelWidgets(busy);
 
     if (s_otaPrimaryBtn && s_otaPrimaryLbl) {
         bool showPrimary = false;
@@ -1124,6 +1388,51 @@ void ui_modals_open_ota() {
     lv_obj_set_style_text_color(title, lv_color_hex(p.textPrimary), 0);
     lv_obj_set_pos(title, 0, 0);
 
+    // Stable / Unstable channel toggle
+    s_otaChanRow = lv_obj_create(s_otaModal);
+    lv_obj_set_size(s_otaChanRow, 204, 36);
+    lv_obj_align(s_otaChanRow, LV_ALIGN_TOP_RIGHT, 0, -2);
+    lv_obj_set_style_bg_color(s_otaChanRow, lv_color_hex(p.bgElevated), 0);
+    lv_obj_set_style_border_width(s_otaChanRow, 1, 0);
+    lv_obj_set_style_border_color(s_otaChanRow, lv_color_hex(p.borderMuted), 0);
+    lv_obj_set_style_radius(s_otaChanRow, 18, 0);
+    lv_obj_set_style_pad_all(s_otaChanRow, 3, 0);
+    lv_obj_set_style_pad_column(s_otaChanRow, 3, 0);
+    lv_obj_set_flex_flow(s_otaChanRow, LV_FLEX_FLOW_ROW);
+    lv_obj_set_scrollable(s_otaChanRow, false);
+
+    auto mkChanBtn = [&](const char *lbl, uint8_t ch, lv_obj_t **outLbl) {
+        lv_obj_t *b = lv_button_create(s_otaChanRow);
+        lv_obj_set_height(b, 28);
+        lv_obj_set_flex_grow(b, 1);
+        lv_obj_set_style_radius(b, 14, 0);
+        lv_obj_set_style_shadow_width(b, 0, 0);
+        lv_obj_set_style_border_width(b, 0, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_t *l = lv_label_create(b);
+        lv_label_set_text(l, lbl);
+        lv_obj_set_style_text_font(l, &lv_font_montserrat_12, 0);
+        lv_obj_center(l);
+        if (outLbl) *outLbl = l;
+        lv_obj_add_event_cb(b, [](lv_event_t *e) {
+            if (isOtaBusyState(s_otaModalState.state)) return;
+            uint8_t want = (uint8_t)(intptr_t)lv_event_get_user_data(e);
+            g_app.otaChannel = want;
+            app_state_save_ota_channel();
+            s_otaModalState = NetOtaStatus{};
+            s_otaModalState.state = OtaState::Checking;
+            s_otaModalState.currentVersion = YOTO_TOUCH_VERSION;
+            s_otaModalState.message = (want == 1)
+                                          ? "Checking Unstable channel..."
+                                          : "Checking Stable channel...";
+            renderOtaModalState();
+            net_ota_check(app_state_ota_manifest_url(), want == 1);
+        }, LV_EVENT_CLICKED, (void *)(intptr_t)ch);
+        return b;
+    };
+    s_otaChanStableBtn   = mkChanBtn("Stable", 0, &s_otaChanStableLbl);
+    s_otaChanUnstableBtn = mkChanBtn("Unstable", 1, &s_otaChanUnstableLbl);
+
     s_otaVerLbl = lv_label_create(s_otaModal);
     lv_obj_set_style_text_font(s_otaVerLbl, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(s_otaVerLbl, lv_color_hex(p.textMuted), 0);
@@ -1178,17 +1487,18 @@ void ui_modals_open_ota() {
         if (s_otaModalState.state == OtaState::Available) {
             std::string url = s_otaModalState.firmwareUrl;
             std::string ver = s_otaModalState.latestVersion;
+            std::string sha = s_otaModalState.expectedSha256;
             s_otaModalState.state = OtaState::Downloading;
             s_otaModalState.percent = 0;
             s_otaModalState.message = "Starting download...";
             renderOtaModalState();
-            net_ota_install(url, ver);
+            net_ota_install(url, ver, sha);
         } else if (!isOtaBusyState(s_otaModalState.state) &&
                    s_otaModalState.state != OtaState::Checking) {
             s_otaModalState.state = OtaState::Checking;
             s_otaModalState.message = "Checking for updates...";
             renderOtaModalState();
-            net_ota_check();
+            net_ota_check(app_state_ota_manifest_url(), g_app.otaChannel == 1);
         }
     }, LV_EVENT_CLICKED, nullptr);
     s_otaPrimaryLbl = lv_label_create(s_otaPrimaryBtn);
@@ -1203,6 +1513,6 @@ void ui_modals_open_ota() {
         s_otaModalState.state = OtaState::Checking;
         s_otaModalState.message = "Checking for updates...";
         renderOtaModalState();
-        net_ota_check();
+        net_ota_check(app_state_ota_manifest_url(), g_app.otaChannel == 1);
     }
 }
